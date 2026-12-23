@@ -1,0 +1,44 @@
+# meshputer-chat
+
+A ncurses MeshCore chat for the M5 CardputerZero (works on any Linux terminal). One Python file.
+It does not drive a radio itself: it talks to a MeshCore companion over TCP, normally the
+[meshputer-radio](https://github.com/bramgn/meshputer-radio) daemon on the same machine.
+
+## Install
+
+```bash
+git clone https://github.com/bramgn/meshputer-chat.git ~/git/meshputer-chat
+~/git/meshputer-chat/meshputer-chat install
+meshputer-chat
+```
+
+`install` makes a venv with the `meshcore` library (needs `python3-venv`), links `meshputer-chat` into
+`~/.local/bin` and adds bash completion. History and settings of `cardputer-mc`, if present, are copied.
+The radio must be running: `systemctl --user start meshputer-radio`.
+
+## Use
+
+```
+meshputer-chat                        # the chat, with the radio on this machine
+meshputer-chat --host HOST[:PORT]     # radio on another machine (there: meshputer-radio network up)
+meshputer-chat --remote [USER@]HOST   # the same, through an ssh tunnel (no network access needed)
+
+meshputer-chat send TARGET TEXT...    # also: read, contacts, addcontact, channels, info, advert,
+                                      # ping, noise, listen
+meshputer-chat update [--check]
+meshputer-chat uninstall [--purge]    # --purge also removes history, settings and saved passwords
+```
+
+Press F4 (or F1) in the chat for all keys and `/commands`. On the CardputerZero the bar at the bottom sits
+above the keys 4 to 8, and `z c f x` act as left, right, up and down.
+
+Under **Options** you choose what each of those five keys does (Help, Actions, Advert, Theme, ...) and how wide
+the list on the left is. Options itself always stays on one of the keys; everything else is also reachable there.
+
+Sound, Bluetooth and network access are settings of the radio: see `meshputer-radio`.
+
+Chat history and settings live in `~/.config/meshputer-chat`.
+
+## License
+
+MIT, see `LICENSE`.
