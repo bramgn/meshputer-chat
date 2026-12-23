@@ -243,7 +243,13 @@ def hhmm(ts: int) -> str:
     return datetime.fromtimestamp(ts or datetime.now().timestamp()).strftime('%H:%M')
 
 
-STATUS_RANK = {'': 0, 'failed': 1, 'sent': 2, 'acked': 3}
+STATUS_RANK = {'': 0, 'sent': 1, 'failed': 2, 'acked': 3}
+
+
+def status_order(m) -> tuple:
+    """Which of two copies of a message knows more: an acknowledgement beats all, then the later try (a resend),
+    then how far that try got."""
+    return m.status == 'acked', m.info.get('tries', 0), STATUS_RANK.get(m.status, 0)
 
 
 def merge_msgs(mine: list, other: list, since: float = 0) -> list:
@@ -261,8 +267,10 @@ def merge_msgs(mine: list, other: list, since: float = 0) -> list:
         if m is None:
             by_id[(o.ts, o.who, o.text)] = o
             continue
-        if STATUS_RANK.get(o.status, 0) > STATUS_RANK.get(m.status, 0):
+        if status_order(o) > status_order(m):
             m.status = o.status
+            if o.info.get('tries'):
+                m.info['tries'] = o.info['tries']
         heard = list(m.info.get('heard', ()))
         heard += [h for h in o.info.get('heard', ()) if h not in heard]
         if heard:
@@ -330,9 +338,9 @@ theme_C['default'] = -1
 theme_THEMES = {
     'blue': (('white', 'blue'), ('black', 'cyan'), ('cyan', 'default'), ('yellow', 'default'),
              ('green', 'default'), ('magenta', 'default'), ('red', 'default')),
-    'green': (('black', 'green'), ('white', 'black'), ('green', 'default'), ('yellow', 'default'),
+    'green': ((16, 28), (16, 46), ('green', 'default'), ('yellow', 'default'),
               ('green', 'default'), ('cyan', 'default'), ('red', 'default')),
-    'amber': (('black', 'yellow'), ('yellow', 'black'), ('yellow', 'default'), ('white', 'default'),
+    'amber': ((16, 136), (16, 214), ('yellow', 'default'), ('white', 'default'),
               ('yellow', 'default'), ('magenta', 'default'), ('red', 'default')),
     # the terminal's own background (dark in the Cardputer's terminal) with black bars: the original "light" theme
     'dark': (('white', 'black'), ('white', 'blue'), ('blue', 'default'), ('default', 'default'),
@@ -417,6 +425,9 @@ def theme_init_colors(theme: str = 'blue'):
         if curses.COLORS >= 256:
             curses.init_pair(2, 16, theme_col(pairs[1][1]))       # a black that bold does not lighten
         theme_SEL = curses.color_pair(2)
+    if curses.COLORS < 256 and theme_col(pairs[0][1]) == theme_col(pairs[1][1]):     # two shades that become one colour
+        curses.init_pair(2, theme_col('black'), theme_col('white'))
+        theme_SEL = curses.color_pair(2)
     theme_HEAD = curses.color_pair(3) | curses.A_BOLD
     theme_UNREAD = curses.color_pair(4) | curses.A_BOLD
     theme_ME = curses.color_pair(5)
@@ -500,6 +511,94 @@ def cut_middle(name: str, n: int) -> str:
 
 def pad(s: str, n: int) -> str:
     return s + NBSP * max(0, n - len(s))
+
+
+# ======================================================================
+# screen and lock
+# ======================================================================
+
+SCREEN_OFF_CHOICES = (0, 30, 60, 120, 300, 600)      # seconds without a key; 0 = never
+LOCKED_OFF = 5                                       # a locked screen goes dark this soon
+
+
+def screen_off_text(secs: int) -> str:
+    return 'never' if not secs else f'{secs} s' if secs < 60 else f'{secs // 60} min'
+
+
+def backlight_file() -> str | None:
+    """The bl_power file of the CardputerZero's own screen when we may write it, else None (ssh, a PC).
+    MESHPUTER_CHAT_BACKLIGHT names another file (tests)."""
+    forced = os.environ.get('MESHPUTER_CHAT_BACKLIGHT')
+    if forced:
+        return forced
+    if not cardputer_keyboard():
+        return None
+    base = '/sys/class/backlight'
+    try:
+        for name in sorted(os.listdir(base)):
+            path = os.path.join(base, name, 'bl_power')
+            if os.access(path, os.W_OK):
+                return path
+    except OSError:
+        pass
+    return None
+
+
+class ScreenMixin:
+    def init_screen(self, screen_off):
+        self.screen_off = screen_off if screen_off in SCREEN_OFF_CHOICES else 0
+        self.backlight = backlight_file()
+        self.dark = False
+        self.locked = False
+        self.lock_tab = False                    # locked, and Tab was just pressed
+        self.last_wake = time.monotonic()
+
+    def light(self, on: bool):
+        if not self.backlight:
+            return
+        try:
+            with open(self.backlight, 'w') as f:
+                f.write('0' if on else '4')      # FB_BLANK_UNBLANK / FB_BLANK_POWERDOWN
+            self.dark = not on
+        except OSError as e:
+            log.warning('screen: %s', e)
+            self.backlight = None
+
+    def wake(self):
+        self.last_wake = time.monotonic()
+        self.dirty = True
+        if self.dark:
+            self.light(True)
+
+    def idle_tick(self):
+        after = LOCKED_OFF if self.locked else self.screen_off
+        if after and not self.dark and time.monotonic() - self.last_wake >= after:
+            self.light(False)
+
+    def lock(self):
+        self.locked, self.lock_tab = True, False
+        self.settings_open = self.help_open = False
+        self.wake()
+
+    def screen_key(self, k) -> bool:
+        """Every key passes here first; True when it is used up: it only woke the screen, or the chat is locked."""
+        was_dark = self.dark
+        self.wake()
+        if not self.locked:
+            return was_dark
+        if k == '\n' and self.lock_tab:
+            self.locked = False
+        self.lock_tab = k == '\t'
+        return True
+
+    def draw_locked(self, scr, h: int, w: int):
+        unread = sum(n for k, n in self.unread.items() if k not in (LOG_KEY, RX_KEY))     # messages only
+        lines = ['Locked', f'{unread} unread' if unread else '', 'Tab, then Enter to unlock']
+        for i, line in enumerate(lines):
+            y = h // 2 - 2 + i * 2
+            if 0 <= y < h:
+                scr.addnstr(y, max(0, (w - len(line)) // 2), line, w - 1, curses.A_BOLD if not i else curses.A_NORMAL)
+        curses.curs_set(0)
 
 
 # ======================================================================
@@ -1193,6 +1292,7 @@ class MessagingMixin:
         who = c['adv_name'] if c else prefix[:8]
         info = dict(p)
         info.update(self.rx_route('TXT_MSG', p.get('text', ''), p.get('sender_timestamp'), prefix))
+        self.wake()
         self.add(('d', prefix), Msg(p.get('sender_timestamp', 0), who, p.get('text', ''),
                                     recv=int(datetime.now().timestamp()), info=info))
 
@@ -1263,14 +1363,14 @@ class MessagingMixin:
         r = await self.transmit(key, msg, contact)
         if r.type in (EventType.MSG_SENT, EventType.OK):      # channel sends are answered with a plain OK
             msg.status = 'sent'
-            msg.info = dict(r.payload)
+            tries = msg.info.get('tries')
+            msg.info = dict(r.payload, **({'tries': tries} if tries else {}))
             if key[0] == 'c':
                 name = (self.mc.self_info or {}).get('name', '')
                 self.pending_repeats[(msg.ts, f'{name}: {msg.text}')] = (msg, time.time())
             if key[0] == 'd':
                 self.expect_ack(msg, r.payload)
-                if self.retries:
-                    asyncio.create_task(self.guarded(self.watch_ack(key, msg)))
+                asyncio.create_task(self.guarded(self.watch_ack(key, msg)))
         else:
             msg.status = 'failed'
             self.status = f'send failed: {describe_error(r.payload)}'
@@ -1327,6 +1427,8 @@ class MessagingMixin:
             sr['sel'] = max(0, sr['sel'] - 1)
         elif k == curses.KEY_DOWN:
             sr['sel'] = min(n - 1, sr['sel'] + 1)
+        elif k == curses.KEY_BTAB:
+            sr['sel'] = (sr['sel'] - 1) % n
         elif k == '\t':                                      # Tab: the next hit, round to the first
             sr['sel'] = (sr['sel'] + 1) % n
         elif k == curses.KEY_PPAGE:
@@ -1456,6 +1558,7 @@ class MessagingMixin:
             if self.need_radio():
                 m = msgs[self.msg_sel]
                 m.status = ''
+                m.info['tries'] = m.info.get('tries', 0) + 1
                 self.status = 'resending...'
                 asyncio.create_task(self.guarded(self.deliver(self.selected, m)))
         elif k == '\n' and msgs:
@@ -1625,12 +1728,12 @@ class SettingsMixin:
                  'rx': ('Radio', 'Radio'), 'noise': ('Noise', 'Noise'), 'clock': ('Clock', 'Clock'), 'reboot': ('Reboot', 'Boot'),
                  'name': ('Name', 'Name'), 'tx_power': ('TX power', 'TX'), 'location': ('Location', 'Loc'),
                  'autoconnect': ('Startup', 'Start'), 'auto_add': ('Auto add', 'Add'), 'repeaters': ('Rptrs', 'Rptrs'),
-                 'retries': ('Retries', 'Retry'), 'width': ('Width', 'Width')}
-    DEFAULT_SHORTCUTS = ('help', 'options', 'actions', 'advert', 'quit')
+                 'retries': ('Retries', 'Retry'), 'width': ('Width', 'Width'), 'lock': ('Lock', 'Lock')}
+    DEFAULT_SHORTCUTS = ('help', 'options', 'actions', 'theme', 'quit')
     SLOT_KEYS = (curses.KEY_F4, curses.KEY_F5, curses.KEY_F6, curses.KEY_F7, curses.KEY_F8)
 
     SETTINGS = ('info', 'autoconnect', 'name', 'tx_power', 'location', 'clock', 'advert', 'reboot', 'auto_add', 'repeaters', 'retries', 'theme',
-                'width', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
+                'width', 'screen_off', 'lock', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
 
     @classmethod
     def valid_shortcuts(cls, value) -> list:
@@ -1677,6 +1780,8 @@ class SettingsMixin:
             await self.advert()
         elif name == 'quit':
             self.confirm_quit = True
+        elif name == 'lock':
+            self.lock()
         elif name == 'log':
             self.select(LOG_KEY)
         elif name == 'rx':
@@ -1710,6 +1815,8 @@ class SettingsMixin:
             ('Send retries', str(self.retries)),
             ('Theme', self.theme),
             ('List width', f'{self.list_width}' if self.list_width else 'automatic'),
+            ('Screen off', screen_off_text(self.screen_off) if self.backlight else 'not on this screen'),
+            ('Lock', 'unlock: Tab, Enter'),
         ] + [(f'Key {4 + i}', self.SHORTCUTS[self.set_pick if self.set_pick and self.set_sel == self.SETTINGS.index(f'key{i}')
                                                else name][0]) for i, name in enumerate(self.shortcuts)] + [
             ('Help', 'keys and commands'),
@@ -1898,12 +2005,23 @@ class SettingsMixin:
         self.list_width = max(MIN_SIDEBAR_W, new)
         self.save_config()
 
+    def change_screen_off(self, step: int):
+        i = SCREEN_OFF_CHOICES.index(self.screen_off)
+        self.screen_off = SCREEN_OFF_CHOICES[(i + step) % len(SCREEN_OFF_CHOICES)]
+        self.save_config()
+
     async def apply_setting(self, which: str, text: str | None = None):
         if which in ('help', 'actions', 'quit'):
             await self.run_shortcut(which)
             return
         if which == 'width':
             self.change_width(1)
+            return
+        if which == 'screen_off':
+            self.change_screen_off(1)
+            return
+        if which == 'lock':
+            self.lock()
             return
         if which == 'info':
             if self.need_radio():
@@ -2015,6 +2133,8 @@ class SettingsMixin:
                 self.set_edit += k
         elif k in ('\x1b', curses.KEY_F2):
             self.settings_open = False
+        elif k == curses.KEY_BTAB:
+            self.set_sel = (self.set_sel - 1) % len(self.SETTINGS)
         elif k == '\t':
             self.set_sel = (self.set_sel + 1) % len(self.SETTINGS)
         elif k == curses.KEY_UP:
@@ -2025,6 +2145,8 @@ class SettingsMixin:
             self.set_sel = max(0, min(len(self.SETTINGS) - 1, self.set_sel + (-self.page_rows() if k == curses.KEY_PPAGE else self.page_rows())))
         elif k in (curses.KEY_HOME, curses.KEY_END):
             self.set_sel = 0 if k == curses.KEY_HOME else len(self.SETTINGS) - 1
+        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'screen_off':
+            self.change_screen_off(1 if k == curses.KEY_RIGHT else -1)
         elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'width':
             self.change_width(1 if k == curses.KEY_RIGHT else -1)
         elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'theme':
@@ -2065,8 +2187,8 @@ class SettingsMixin:
             self.advert_menu_open = False
             back, self.advert_back = self.advert_back, None
             self.restore(back)
-        elif k == '\t':
-            self.advert_sel = (self.advert_sel + 1) % len(self.ADVERT_CHOICES)
+        elif k in ('\t', curses.KEY_BTAB):
+            self.advert_sel = (self.advert_sel + (1 if k == '\t' else -1)) % len(self.ADVERT_CHOICES)
         elif k == curses.KEY_UP:
             self.advert_sel = 0
         elif k == curses.KEY_DOWN:
@@ -2108,7 +2230,7 @@ class SettingsMixin:
             if i == self.set_sel and self.set_edit is not None:
                 val = self.set_edit + '_'
             which = self.SETTINGS[i]
-            if i == self.set_sel and (which in ('theme', 'width') or which.startswith('key')):
+            if i == self.set_sel and (which in ('theme', 'width', 'screen_off') or which.startswith('key')):
                 val = f'< {val} >'                        # left and right change this one
             line = f'{label:<31}{val}'
             attr = theme_SEL if i == self.set_sel else theme_REV
@@ -2116,7 +2238,7 @@ class SettingsMixin:
         which = self.SETTINGS[self.set_sel]
         hint = 'Enter save · Esc cancel' if self.set_edit is not None else \
             (self.pick_error or '←/→ choose · Enter save · Esc cancel') if self.set_pick else \
-            ('←/→ change · ' if which in ('theme', 'width') or which.startswith('key') else '') + 'Enter change · Esc close'
+            ('←/→ change · ' if which in ('theme', 'width', 'screen_off') or which.startswith('key') else '') + 'Enter change · Esc close'
         scr.addnstr(y0 + bh - 1, x0 + 1, hint, bw - 2, theme_REV | curses.A_DIM)
         curses.curs_set(0)
 
@@ -2665,6 +2787,8 @@ class ContactsMixin:
         n = len(self.menu_actions())
         if k == '\x1b' or self.is_shortcut(k, 'actions'):
             self.cmenu_open = False
+        elif k == curses.KEY_BTAB:
+            self.cmenu_sel = (self.cmenu_sel - 1) % n
         elif k == '\t':                                     # Tab walks through the entries, round to the top
             self.cmenu_sel = (self.cmenu_sel + 1) % n
         elif k == curses.KEY_UP:
@@ -2700,7 +2824,7 @@ class ContactsMixin:
         elif k == '\n':
             self.ask = None
             await a['cb'](a['text'], a['contact'])
-        elif k == '\t' and 'check' in a:
+        elif k in ('\t', curses.KEY_BTAB) and 'check' in a:
             a['check'] = not a['check']
         elif k in ('\x7f', '\b') or k == curses.KEY_BACKSPACE:
             a['text'] = a['text'][:-1]
@@ -2750,9 +2874,9 @@ class CommandsMixin:
     COLON_COMMANDS = frozenset(('contact', 'ct', 'menu', 'actions', 'act', 'ping', 'info', 'reboot', 'theme', 'advert', 'find', 'search',
                                 'trace', 'channel', 'ch', 'quit', 'exit', 'connect', 'disconnect', 'reload', 'options',
                                 'settings', 'clear', 'cls', 'log', 'console', 'radio', 'rx', 'rxlog', 'repeaters',
-                                'help', 'q', 'h', '?'))
+                                'help', 'q', 'h', '?', 'lock'))
     COMMAND_NAMES = ('act', 'actions', 'advert', 'channel', 'clear', 'connect', 'contact', 'disconnect', 'help', 'info', 'log', 'menu', 'quit',
-                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace')
+                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace', 'lock')
 
     def complete(self):
         """Tab completion for /commands in the input line."""
@@ -2805,6 +2929,9 @@ class CommandsMixin:
             return
         if name == 'reboot':
             self.ask_reboot()
+            return
+        if name == 'lock':
+            self.lock()
             return
         if name == 'theme':
             self.theme_command(arg)
@@ -2881,11 +3008,11 @@ class CommandsMixin:
         ('F4', 'this help (also F1). The bar sits above the keys 4 to 8: press the key under a label (Fn + it, or just the digit when you are not typing)'),
         ('F5', 'options (name, TX power, theme, list width, what keys 4 to 8 do, ...) (also F2)'),
         ('F6', 'actions for the selected item (see above)'),
-        ('F7', 'send an advert (zero hop or flood). The Log (status messages, lights up on problems) is in the list on the left, or /log'),
+        ('F7', 'the next theme. Options sets what F4 to F8 do; an advert is in Options or /advert. The Log (lights up on problems) is in the list, or /log'),
         ('F8', 'quit (asks to confirm) (also F10)'),
         ('F3', 'choose device and connect / disconnect'),
         ('F9', 'Radio: every packet heard (Tab: select, Enter = details)'),
-        ('1 ... 9, 0', 'without function keys (a phone over ssh): the digits press F1 ... F9 and F10 whenever you are not typing, so 6 = actions, 7 = advert, 0 = quit; MESHPUTER_CHAT_DIGITS=1|0 forces this'),
+        ('1 ... 9, 0', 'without function keys (a phone over ssh): the digits press F1 ... F9 and F10 whenever you are not typing, so 6 = actions, 7 = theme, 0 = quit; MESHPUTER_CHAT_DIGITS=1|0 forces this'),
         ('^Q', 'quit immediately'),
         ('^C, Alt-X, Alt-Q', 'ask whether to quit, like F8; the same key again, y or Enter says yes'),
         ('^A ^E', 'start / end of line'),
@@ -2915,6 +3042,8 @@ class CommandsMixin:
         ('/ping [name]', 'ping the selected or named repeater / room server'),
         ('/info  /i', 'this radio: public key, firmware, battery, ...'),
         ('/reboot', 'reboot the radio (asks first)'),
+        ('Shift+Tab', 'like Tab, but backwards'),
+        ('/lock', 'lock the keys and darken the screen; Tab, then Enter unlocks (also in Options, or on a key)'),
         ('/theme [name]', 'list themes / switch to one'),
         ('/repeaters', 'show / hide repeaters'),
         ('//text', 'send a message starting with /'),
@@ -3014,6 +3143,8 @@ class UiMixin:
     QUIT_KEYS = ('\x03', '\x1bx', '\x1bX', '\x1bq', '\x1bQ')
 
     async def handle_key(self, k):
+        if self.screen_key(k):
+            return
         if k == '\x0c':                       # Ctrl-L: full repaint
             self.repaint = True
             self.dirty = True
@@ -3045,6 +3176,11 @@ class UiMixin:
         if self.details is not None:
             self.dirty = True
             page = max(1, self.scr_h - 5)
+            if k == curses.KEY_BTAB:                               # a page back; from the top round to the end
+                last = max(0, len(self.details) - page)
+                self.details_scroll = last if self.details_scroll <= 0 else max(0, self.details_scroll - page)
+                self.dirty = True
+                return
             if k == '\t':                                          # Tab: the next page; after the last one, back to the top
                 last = max(0, len(self.details) - page)
                 self.details_scroll = 0 if self.details_scroll >= last else self.details_scroll + page
@@ -3081,6 +3217,9 @@ class UiMixin:
                 self.help_scroll = max(0, self.help_scroll - 10)
             elif k == curses.KEY_NPAGE:
                 self.help_scroll += 10
+            elif k == curses.KEY_BTAB:
+                end = max(0, len(self.HELP) - max(3, self.scr_h - 4))
+                self.help_scroll = end if self.help_scroll <= 0 else max(0, min(self.help_scroll, end) - 10)
             elif k == '\t':                                  # Tab: the next page; at the end, back to the top
                 self.help_scroll = 0 if self.help_scroll >= max(0, len(self.HELP) - max(3, self.scr_h - 4)) else self.help_scroll + 10
             elif k == curses.KEY_HOME:
@@ -3146,6 +3285,8 @@ class UiMixin:
         if self.settings_open:
             await self.handle_settings_key(k)
             return
+        if k == curses.KEY_BTAB:
+            k = '\x1b'
         if self.focus == 'fkeys' and await self.handle_fkeys_key(k):
             return
         if self.focus == 'side' and self.handle_side_key(k):
@@ -3466,6 +3607,10 @@ class UiMixin:
             scr.clear()
             self.repaint = False
         scr.erase()
+        if self.locked:                              # nothing of the chat shows
+            self.draw_locked(scr, h, w)
+            scr.refresh()
+            return
         if h < 6 or w < MIN_SIDEBAR_W + 20:
             scr.addstr(0, 0, 'terminal too small'[:w - 1])
             scr.refresh()
@@ -3641,7 +3786,7 @@ class FocusTrail:
         self._focus = trail.pop() if trail else 'side'
 
 
-class App(FocusTrail, ConnectionMixin, MessagingMixin, SettingsMixin, ContactsMixin, ChannelsMixin, RepeaterMixin, CommandsMixin, UiMixin):
+class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixin, ContactsMixin, ChannelsMixin, RepeaterMixin, CommandsMixin, UiMixin):
     @property
     def status(self) -> str:
         return self._status
@@ -3658,7 +3803,7 @@ class App(FocusTrail, ConnectionMixin, MessagingMixin, SettingsMixin, ContactsMi
 
     def save_config(self):
         cfg = {'show_repeaters': self._show_repeaters, 'auto_connect': self.auto_connect,
-               'theme': self.theme, 'shortcuts': self.shortcuts, 'list_width': self.list_width, 'favorites': sorted(self.favorites), 'channels': self.chan_prefs, 'retries': self.retries,
+               'theme': self.theme, 'shortcuts': self.shortcuts, 'list_width': self.list_width, 'screen_off': self.screen_off, 'favorites': sorted(self.favorites), 'channels': self.chan_prefs, 'retries': self.retries,
                'collapsed': sorted(self.collapsed), 'fav_only': self.fav_only, 'contact_sort': self.contact_sort}
         try:
             os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
@@ -3734,6 +3879,7 @@ class App(FocusTrail, ConnectionMixin, MessagingMixin, SettingsMixin, ContactsMi
         width = cfg.get('list_width')
         self.list_width = width if isinstance(width, int) and MIN_SIDEBAR_W <= width <= SIDEBAR_W else 0     # 0 = automatic
         self.scr_w = 80
+        self.init_screen(cfg.get('screen_off'))
         self.set_pick: str | None = None     # Options, a Key row: the choice being made, not saved yet
         self.pick_error: str | None = None
         self.scroll = 0                      # lines scrolled up from bottom
@@ -4346,6 +4492,29 @@ def cmd_names() -> int:
 # cli
 # ======================================================================
 
+def shift_held() -> bool:
+    """Is a Shift key down on the CardputerZero's keyboard now? Its terminal sends a plain Tab for Shift+Tab, so ask
+    the input devices (needs the `input` group)."""
+    if not cardputer_keyboard():
+        return False
+    import fcntl
+    import glob
+    eviocgkey = (2 << 30) | (96 << 16) | (ord('E') << 8) | 0x18
+    for path in glob.glob('/dev/input/event*'):
+        bits = bytearray(96)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(fd, eviocgkey, bits)
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+        if any(bits[code // 8] >> (code % 8) & 1 for code in (42, 54)):      # KEY_LEFTSHIFT, KEY_RIGHTSHIFT
+            return True
+    return False
+
+
 def read_key(scr):
     """One key from curses. Alt+key arrives as ESC followed at once by the key: returned as '\\x1b' + key."""
     k = scr.get_wch()
@@ -4354,6 +4523,14 @@ def read_key(scr):
             nxt = scr.get_wch()
         except curses.error:
             return k                          # a lone Esc
+        if nxt == '[':                        # ESC [ Z, Shift+Tab, when terminfo does not name it
+            try:
+                z = scr.get_wch()
+            except curses.error:
+                return k + nxt
+            if z == 'Z':
+                return curses.KEY_BTAB
+            curses.unget_wch(z)
         if isinstance(nxt, str):
             return k + nxt
         curses.unget_wch(nxt)                 # Esc, then a function key
@@ -4366,6 +4543,7 @@ async def ui(scr, app: App):
     scr.nodelay(True)
     scr.keypad(True)
     while not app.quit:
+        app.idle_tick()
         try:
             k = read_key(scr)
         except curses.error:
@@ -4379,6 +4557,8 @@ async def ui(scr, app: App):
         if k == curses.KEY_RESIZE:
             app.dirty = True
             continue
+        if k == '\t' and shift_held():
+            k = curses.KEY_BTAB
         await app.handle_key(k)
 
 async def run(scr, args):
@@ -4390,6 +4570,11 @@ async def run(scr, args):
             await asyncio.sleep(5)
             app.sync_history()
     saver = asyncio.create_task(autosave())
+    app.light(True)                              # also after a run that was killed with the screen off
+    atexit.register(app.light, True)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        loop.add_signal_handler(sig, lambda: setattr(app, 'quit', True))
 
     async def update_notice():
         await asyncio.sleep(10)                          # after the connection message has had its moment
@@ -4404,6 +4589,7 @@ async def run(scr, args):
     finally:
         notice.cancel()
         saver.cancel()
+        app.light(True)
         app.sync_history()
         await app.disconnect()
 

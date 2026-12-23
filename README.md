@@ -35,6 +35,11 @@ above the keys 4 to 8, and `z c f x` act as left, right, up and down.
 Under **Options** you choose what each of those five keys does (Help, Actions, Advert, Theme, ...) and how wide
 the list on the left is. Options itself always stays on one of the keys; everything else is also reachable there.
 
+**Screen off** (Options) darkens the CardputerZero's screen after a while without a key; any key brings it back,
+and so does a private message. **Lock** (Options, `/lock`, or one of the five keys) ignores all keys until you
+press Tab and then Enter. It guards against pressing keys by accident; it is not a password. Both work while the
+chat is running.
+
 Sound, Bluetooth and network access are settings of the radio: see `meshputer-radio`.
 
 Chat history and settings live in `~/.config/meshputer-chat`.
