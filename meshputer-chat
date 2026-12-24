@@ -17,6 +17,7 @@ import curses
 import locale
 import os
 import collections
+import itertools
 import json
 import logging
 import math
@@ -556,6 +557,7 @@ class ScreenMixin:
         self.last_wake = time.monotonic()
         self.cap_missing = False
         self.cap_checked = 0.0
+        self.retrying = False
         self.gps = Gps(gps_device() or '')
         if self.gps.path:
             self.gps.open()
@@ -1260,6 +1262,8 @@ class ConnectionMixin:
             if isinstance(e, asyncio.CancelledError):
                 raise
             self.status = f'connect failed: {str(e) or type(e).__name__}'
+            if HOST == LOCAL and not REMOTE and not self.retrying:
+                asyncio.create_task(self.guarded(self.retry(self.status)))
         finally:
             self.connecting = False
             self.dirty = True
@@ -1314,23 +1318,38 @@ class ConnectionMixin:
             asyncio.create_task(self.guarded(self.connection_lost()))
 
     async def connection_lost(self):
-        """The link broke without us asking (the radio daemon stopped or restarted): connect again, a few times."""
+        """The link broke without us asking (the radio daemon stopped or restarted): connect again."""
         log.warning('connection lost; reconnecting')
         await self.disconnect('connection lost')
-        for n, wait in enumerate((2, 5, 15, 30, 60), 1):
-            self.status = f'connection lost; reconnecting in {wait}s ({n}/5)'
+        await self.retry('connection lost')
+
+    async def retry(self, why: str):
+        """Try to connect until it works. The radio on this machine is waited for as long as it takes (the LoRa Cap can be
+        off for a while); one reached over the network or ssh gets five tries, so a server is not hammered."""
+        if self.retrying:
+            return
+        self.retrying = True
+        try:
+            local = HOST == LOCAL and not REMOTE
+            waits = itertools.chain((2, 5), itertools.repeat(10)) if local else iter((2, 5, 15, 30, 60))
+            for wait in waits:
+                self.status = f'{why}; trying again in {wait}s'
+                self.dirty = True
+                await asyncio.sleep(wait)
+                while self.connecting:
+                    await asyncio.sleep(0.5)
+                if self.quit or self.mc is not None:
+                    return                            # quitting, or the user already reconnected
+                self.connect_to()
+                while self.connecting:
+                    await asyncio.sleep(0.5)
+                if self.mc is not None:
+                    log.info('reconnected')
+                    return
+            self.status = 'could not reconnect: press F3 to try again'
             self.dirty = True
-            await asyncio.sleep(wait)
-            if self.quit or self.mc is not None or self.connecting:
-                return                            # quitting, or the user already reconnected
-            self.connect_to()
-            while self.connecting:
-                await asyncio.sleep(0.5)
-            if self.mc is not None:
-                log.info('reconnected')
-                return
-        self.status = 'could not reconnect: press F3 to try again'
-        self.dirty = True
+        finally:
+            self.retrying = False
 
     async def load_channels(self) -> int | None:
         """Refresh self.channels from the radio; returns the first free slot, if any."""
@@ -4476,6 +4495,13 @@ async def ensure_radio():
         raise RuntimeError(f'no radio on {REMOTE} (there: systemctl --user start {RADIO_SERVICE})')
     if HOST != LOCAL:
         raise RuntimeError(f'no radio on {HOST}:{DAEMON_PORT} (there: {RADIO_SERVICE} network up)')
+    try:
+        with open(RADIO_STATUS) as f:
+            st = json.load(f)
+        if st.get('cap') is False and time.time() - st.get('written', 0) < 10:
+            raise RuntimeError('no LoRa Cap: put it on, the radio then starts by itself')
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     raise RuntimeError(f'radio not running; start it: systemctl --user start {RADIO_SERVICE}')
 
 
