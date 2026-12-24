@@ -40,6 +40,9 @@ and so does a private message. **Lock** (Options, `/lock`, or one of the five ke
 press Tab and then Enter. It guards against pressing keys by accident; it is not a password. Both work while the
 chat is running.
 
+**Alt+A** jumps to the next conversation with unread messages, private ones and mentions first, and back again when
+there are none left.
+
 With the radio on the Cardputer itself, the title bar says `no LoRa Cap` when the radio does not find the Cap
 (needs a `meshputer-radio` that reports it).
 

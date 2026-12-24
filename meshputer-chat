@@ -3248,6 +3248,7 @@ class CommandsMixin:
         ('Left / Right', 'list <-> messages; on the function keys: pick one, Enter presses it'),
         ('Esc', 'one step back: from the input, the messages or the function keys to where you came from (usually the list)'),
         ('Space, / or :', 'start typing from anywhere; / or : starts a command, so /q or :q always quits'),
+        ('Alt+A', 'jump to the next conversation with unread messages (private and mentions first); then back to where you were'),
         ('F4', 'this help (also F1). The bar sits above the keys 4 to 8: press the key under a label (Fn + it, or just the digit when you are not typing)'),
         ('F5', 'options (name, TX power, theme, list width, what keys 4 to 8 do, ...) (also F2)'),
         ('F6', 'actions for the selected item (see above)'),
@@ -3403,6 +3404,11 @@ class UiMixin:
         if k in self.QUIT_KEYS:
             self.confirm_quit = True
             self.dirty = True
+            return
+        if k in ('\x1ba', '\x1bA'):
+            if not (self.ask or self.details is not None or self.help_open or self.noise_open or self.confirm_remove
+                    or self.settings_open or self.cmenu_open or self.advert_menu_open or self.search):
+                self.jump_activity()
             return
         if isinstance(k, str) and len(k) == 2 and k[0] == '\x1b':
             return                            # any other Alt combination does nothing
@@ -4126,6 +4132,7 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.list_width = width if isinstance(width, int) and MIN_SIDEBAR_W <= width <= SIDEBAR_W else 0     # 0 = automatic
         self.scr_w = 80
         self.init_screen(cfg.get('screen_off'))
+        self.jump_home: tuple | None = None  # where Alt+A started from
         self.key_base: tuple | None = None   # Options, a Key row: (slot, the layout stepping started from)
         self.scroll = 0                      # lines scrolled up from bottom
         self.buf = ''
@@ -4283,6 +4290,29 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.unread.pop(key, None)
         self.scroll = 0
         self.dirty = True
+
+    def jump_activity(self):
+        """Alt+A, as in irssi: the next conversation with unread messages, private ones and mentions of us first. When all
+        have been seen, back to where the jumping started."""
+        me = (((self.mc.self_info or {}).get('name') if self.mc else '') or '').lower()
+        order = [key for key, _ in self.entries()]
+
+        def rank(key):
+            new = self.history.get(key, [])[-self.unread[key]:]
+            urgent = key[0] != 'c' or bool(me) and any(me in m.text.lower() for m in new)
+            return (not urgent, order.index(key) if key in order else len(order))
+
+        waiting = [k for k, n in self.unread.items() if n and k not in (LOG_KEY, RX_KEY, self.selected)]
+        if waiting:
+            if self.jump_home is None:
+                self.jump_home = self.selected
+            self.select(min(waiting, key=rank))
+        elif self.jump_home is not None:
+            home, self.jump_home = self.jump_home, None
+            self.select(home)
+        else:
+            self.status = 'no unread messages'
+            self.dirty = True
 
     GROUPS = ('Channels', 'Contacts', 'Repeaters', 'Console')
 
