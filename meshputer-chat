@@ -1913,7 +1913,10 @@ class MessagingMixin:
             if m.mine and m.info.get('heard'):
                 mark = ' ✓'                   # heard back from at least one repeater; Enter shows how many
             body = f'{screen_name(m.who)}: {m.text}' if m.who else m.text
-            prefix = f'{hhmm(m.ts)} ' if width >= TIME_MIN_WIDTH else ''
+            if self.selected in (LOG_KEY, RX_KEY):   # when something happened matters here, narrow screen or not
+                prefix = '' if self.selected[0] in self.no_times else f'{datetime.fromtimestamp(m.ts):%H:%M:%S} '
+            else:
+                prefix = f'{hhmm(m.ts)} ' if width >= TIME_MIN_WIDTH else ''
             attr = (theme_NOTE if m.who == '*' else theme_FAIL if m.status == 'failed'
                     else theme_ME if m.mine else curses.A_NORMAL)
             wrapped = textwrap.wrap(body + mark, max(10, width - len(prefix)),
@@ -1941,6 +1944,60 @@ class SettingsMixin:
     SETTINGS = ('info', 'autoconnect', 'name', 'tx_power', 'location', 'clock', 'advert', 'reboot', 'auto_add', 'repeaters', 'retries', 'theme',
                 'width', 'screen_off', 'lock', 'gps', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
 
+    # settings with a fixed set of values: < and > change them, at once
+    CHOICES = ('autoconnect', 'tx_power', 'auto_add', 'repeaters', 'retries', 'theme', 'width', 'screen_off', 'key0', 'key1', 'key2', 'key3', 'key4')
+
+    async def change_setting(self, which: str, step: int):
+        """One step left or right in Options; it takes effect and is saved at once."""
+        if which.startswith('key'):
+            self.change_key(int(which[3]), step)
+        elif which == 'width':
+            self.change_width(step)
+        elif which == 'screen_off':
+            self.change_screen_off(step)
+        elif which == 'theme':
+            names = list(theme_THEMES)
+            self.set_theme(names[(names.index(self.theme) + step) % len(names)])
+        elif which == 'retries':
+            self.retries = (self.retries + step) % (MAX_RETRIES + 1)
+            self.save_config()
+            self.status = f'send retries: {self.retries}'
+        elif which == 'repeaters':
+            self.show_repeaters = not self.show_repeaters
+        elif which == 'autoconnect':
+            self.auto_connect = not self.auto_connect
+            self.save_config()
+            self.status = f'connect on startup: {"on" if self.auto_connect else "off"}'
+        elif which == 'auto_add' and self.need_radio():
+            manual = not self.mc.self_info.get('manual_add_contacts', False)
+            r = await self.mc.commands.set_manual_add_contacts(manual)
+            self.radio_saved(r, 'manual_add_contacts', manual)
+        elif which == 'tx_power' and self.need_radio():
+            now = self.mc.self_info.get('tx_power', TX_POWER_MAX)
+            await self.apply_setting(which, str(max(TX_POWER_MIN, min(TX_POWER_MAX, now + step))))
+
+    def radio_saved(self, r, key: str, value):
+        """Say how the radio took a setting and remember it (the library may have replaced self_info)."""
+        if r.type == EventType.ERROR:
+            self.status = f'setting failed: {describe_error(r.payload)}'
+        else:
+            self.mc.self_info[key] = value
+            self.status = 'saved'
+
+    def change_key(self, slot: int, step: int):
+        """The next action on a key. Stepping starts from the layout the row was entered with, so passing by an action
+        that is on another key does not leave the keys shuffled."""
+        if self.key_base is None or self.key_base[0] != slot:
+            self.key_base = (slot, list(self.shortcuts))
+        base, names = self.key_base[1], list(self.SHORTCUTS)
+        i = names.index(self.shortcuts[slot])
+        for _ in names:
+            i = (i + step) % len(names)
+            if names[i] in base or base[slot] != 'options':     # Options must stay on a key
+                break
+        self.shortcuts = list(base)
+        self.set_shortcut(slot, names[i])
+
     @classmethod
     def valid_shortcuts(cls, value) -> list:
         """The saved shortcuts, or the default when they are not five different known ones including Options."""
@@ -1965,14 +2022,14 @@ class SettingsMixin:
     async def run_shortcut(self, name: str):
         self.dirty = True
         if name == 'options':
-            self.settings_open, self.set_edit, self.set_pick = not self.settings_open, None, None
+            self.settings_open, self.set_edit, self.key_base = not self.settings_open, None, None
             return
         if name == 'theme':
             await self.apply_setting('theme')
             return
         if name in ('autoconnect', 'name', 'tx_power', 'location', 'auto_add', 'repeaters', 'retries', 'width'):
             # a setting: show it in Options and press Enter there, so the new value (or the input) is in sight
-            self.settings_open, self.set_edit, self.set_pick = True, None, None
+            self.settings_open, self.set_edit, self.key_base = True, None, None
             self.set_sel = self.SETTINGS.index(name)
             await self.handle_settings_key('\n')
             return
@@ -2026,8 +2083,7 @@ class SettingsMixin:
             ('Screen off', screen_off_text(self.screen_off) if self.backlight else 'not on this screen'),
             ('Lock', 'unlock: Tab, Enter'),
             ('GPS', self.gps.summary()),
-        ] + [(f'Key {4 + i}', self.SHORTCUTS[self.set_pick if self.set_pick and self.set_sel == self.SETTINGS.index(f'key{i}')
-                                               else name][0]) for i, name in enumerate(self.shortcuts)] + [
+        ] + [(f'Key {4 + i}', self.SHORTCUTS[name][0]) for i, name in enumerate(self.shortcuts)] + [
             ('Help', 'keys and commands'),
             ('Actions', 'for the selected item...'),
             ('Quit', 'leave the chat'),
@@ -2227,11 +2283,8 @@ class SettingsMixin:
         if which in ('help', 'actions', 'quit'):
             await self.run_shortcut(which)
             return
-        if which == 'width':
-            self.change_width(1)
-            return
-        if which == 'screen_off':
-            self.change_screen_off(1)
+        if which in self.CHOICES and which != 'tx_power':      # Enter is one step on; TX power can be typed
+            await self.change_setting(which, 1)
             return
         if which == 'lock':
             self.lock()
@@ -2264,32 +2317,10 @@ class SettingsMixin:
             self.advert_back = 'options' if self.mc else None
             await self.advert()
             return
-        if which == 'repeaters':
-            self.show_repeaters = not self.show_repeaters
-            return
-        if which == 'retries':
-            self.retries = (self.retries + 1) % (MAX_RETRIES + 1)
-            self.save_config()
-            self.status = f'send retries: {self.retries}'
-            return
-        if which == 'theme':
-            names = list(theme_THEMES)
-            self.set_theme(names[(names.index(self.theme) + 1) % len(names)])
-            return
-        if which == 'autoconnect':
-            self.auto_connect = not self.auto_connect
-            self.save_config()
-            self.status = f'connect on startup: {"on" if self.auto_connect else "off"}'
-            return
         if not self.need_radio():
             return
-        si = self.mc.self_info
         cmds = self.mc.commands
-        if which == 'auto_add':
-            manual = not si.get('manual_add_contacts', False)
-            r = await cmds.set_manual_add_contacts(manual)
-            ok_val = ('manual_add_contacts', manual)
-        elif which == 'name' and text:
+        if which == 'name' and text:
             r = await cmds.set_name(text)
             ok_val = ('name', text)
         elif which == 'location' and text is not None:
@@ -2323,23 +2354,8 @@ class SettingsMixin:
 
     async def handle_settings_key(self, k):
         which = self.SETTINGS[self.set_sel]
-        if which.startswith('key') and (self.set_pick or k in ('\n', ' ', curses.KEY_LEFT, curses.KEY_RIGHT)):
-            slot, names = int(which[3]), list(self.SHORTCUTS)
-            if k in (curses.KEY_LEFT, curses.KEY_RIGHT):
-                step = 1 if k == curses.KEY_RIGHT else -1
-                self.set_pick = names[(names.index(self.set_pick or self.shortcuts[slot]) + step) % len(names)]
-                self.pick_error = None
-            elif k in ('\n', ' '):
-                if self.set_pick is None:
-                    self.set_pick, self.pick_error = self.shortcuts[slot], None
-                else:
-                    self.pick_error = self.set_shortcut(slot, self.set_pick)
-                    if not self.pick_error:
-                        self.set_pick = None
-            elif k == '\x1b':
-                self.set_pick = self.pick_error = None
-            self.dirty = True
-            return
+        if k not in (curses.KEY_LEFT, curses.KEY_RIGHT, '\n', ' '):
+            self.key_base = None
         if self.set_edit is not None:
             if k == '\n':
                 text, self.set_edit = self.set_edit.strip(), None
@@ -2364,14 +2380,8 @@ class SettingsMixin:
             self.set_sel = max(0, min(len(self.SETTINGS) - 1, self.set_sel + (-self.page_rows() if k == curses.KEY_PPAGE else self.page_rows())))
         elif k in (curses.KEY_HOME, curses.KEY_END):
             self.set_sel = 0 if k == curses.KEY_HOME else len(self.SETTINGS) - 1
-        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'screen_off':
-            self.change_screen_off(1 if k == curses.KEY_RIGHT else -1)
-        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'width':
-            self.change_width(1 if k == curses.KEY_RIGHT else -1)
-        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which == 'theme':
-            names = list(theme_THEMES)
-            step = 1 if k == curses.KEY_RIGHT else -1
-            self.set_theme(names[(names.index(self.theme) + step) % len(names)])
+        elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and which in self.CHOICES:
+            await self.change_setting(which, 1 if k == curses.KEY_RIGHT else -1)
         elif k in ('\n', ' '):
             if which in ('name', 'tx_power', 'location'):
                 if not self.need_radio():
@@ -2449,15 +2459,20 @@ class SettingsMixin:
             if i == self.set_sel and self.set_edit is not None:
                 val = self.set_edit + '_'
             which = self.SETTINGS[i]
-            if i == self.set_sel and (which in ('theme', 'width', 'screen_off') or which.startswith('key')):
+            if i == self.set_sel and self.set_edit is None and which in self.CHOICES:
                 val = f'< {val} >'                        # left and right change this one
             line = f'{label:<31}{val}'
             attr = theme_SEL if i == self.set_sel else theme_REV
             scr.addnstr(y0 + 1 + i - off, x0 + 1, pad(line, bw - 2), bw - 2, attr)
         which = self.SETTINGS[self.set_sel]
-        hint = 'Enter save · Esc cancel' if self.set_edit is not None else \
-            (self.pick_error or '←/→ choose · Enter save · Esc cancel') if self.set_pick else \
-            ('←/→ change · ' if which in ('theme', 'width', 'screen_off') or which.startswith('key') else '') + 'Enter change · Esc close'
+        if self.set_edit is not None:
+            hint = 'Enter save · Esc cancel'
+        elif which == 'tx_power':
+            hint = '←/→ change · Enter type · Esc close'
+        elif which in self.CHOICES:
+            hint = '←/→ change · Esc close'
+        else:
+            hint = 'Enter select · Esc close'
         scr.addnstr(y0 + bh - 1, x0 + 1, hint, bw - 2, theme_REV | curses.A_DIM)
         curses.curs_set(0)
 
@@ -2563,7 +2578,8 @@ class ContactsMixin:
         if key[0] == 'c':
             return self.chan_actions(key)
         if key[0] in ('l', 'r'):
-            return (('Browse lines' if key[0] == 'l' else 'Browse packets', 'browse'), ('Clear', 'clear'))
+            stamps = f'Timestamps: {"off" if key[0] in self.no_times else "on"}'
+            return (('Browse lines' if key[0] == 'l' else 'Browse packets', 'browse'), (stamps, 'times'), ('Clear', 'clear'))
         return self.contact_menu_actions()
 
     def contact_menu_actions(self) -> tuple:
@@ -2635,6 +2651,11 @@ class ContactsMixin:
             self.focus, self.msg_sel = 'msgs', max(0, len(self.history.get(key, [])) - 1)
         elif action == 'clear':
             self.clear_current(key)
+        elif action == 'times':
+            self.no_times ^= {key[0]}
+            self.save_config()
+            self.status = f'timestamps {"off" if key[0] in self.no_times else "on"}'
+            self.dirty = True
         elif action in ('notify', 'keep', 'people', 'block', 'rename'):
             await self.channel_action(action, key)
         elif action == 'chdetails':
@@ -4027,7 +4048,7 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
     def save_config(self):
         cfg = {'show_repeaters': self._show_repeaters, 'auto_connect': self.auto_connect,
                'theme': self.theme, 'shortcuts': self.shortcuts, 'list_width': self.list_width, 'screen_off': self.screen_off, 'favorites': sorted(self.favorites), 'channels': self.chan_prefs, 'retries': self.retries,
-               'collapsed': sorted(self.collapsed), 'fav_only': self.fav_only, 'contact_sort': self.contact_sort}
+               'collapsed': sorted(self.collapsed), 'no_times': sorted(self.no_times), 'fav_only': self.fav_only, 'contact_sort': self.contact_sort}
         try:
             os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
             with open(CONFIG_FILE, 'w') as f:
@@ -4099,12 +4120,13 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.retries = max(0, min(MAX_RETRIES, int(cfg.get('retries', 1))))
         self.theme = cfg.get('theme') if cfg.get('theme') in theme_THEMES else 'blue'
         self.shortcuts = self.valid_shortcuts(cfg.get('shortcuts'))
+        hidden = cfg.get('no_times')          # Log ('l') and Radio ('r') without timestamps
+        self.no_times: set[str] = set(hidden) & {'l', 'r'} if isinstance(hidden, list) else set()
         width = cfg.get('list_width')
         self.list_width = width if isinstance(width, int) and MIN_SIDEBAR_W <= width <= SIDEBAR_W else 0     # 0 = automatic
         self.scr_w = 80
         self.init_screen(cfg.get('screen_off'))
-        self.set_pick: str | None = None     # Options, a Key row: the choice being made, not saved yet
-        self.pick_error: str | None = None
+        self.key_base: tuple | None = None   # Options, a Key row: (slot, the layout stepping started from)
         self.scroll = 0                      # lines scrolled up from bottom
         self.buf = ''
         self.pos = 0
