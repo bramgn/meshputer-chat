@@ -40,6 +40,13 @@ and so does a private message. **Lock** (Options, `/lock`, or one of the five ke
 press Tab and then Enter. It guards against pressing keys by accident; it is not a password. Both work while the
 chat is running.
 
+With the radio on the Cardputer itself, the title bar says `no LoRa Cap` when the radio does not find the Cap
+(needs a `meshputer-radio` that reports it).
+
+**GPS** (Options, `/gps`, or one of the five keys) shows what the receiver on the Cap-LoRa sees. With a fix,
+contacts and repeaters that advertise a position get a distance and direction. Your position stays in the app:
+it is not given to the radio. Needs `enable_uart=1` in `/boot/firmware/config.txt`.
+
 Sound, Bluetooth and network access are settings of the radio: see `meshputer-radio`.
 
 Chat history and settings live in `~/.config/meshputer-chat`.

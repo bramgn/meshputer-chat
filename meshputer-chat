@@ -48,6 +48,7 @@ COMPLETION_FILE = os.path.expanduser(f'~/.local/share/bash-completion/completion
 UPDATE_REPO = 'https://github.com/bramgn/meshputer-chat.git'     # where `update` and the start-up notice look
 UPDATE_BRANCH = 'master'
 RADIO_SERVICE = 'meshputer-radio'
+RADIO_STATUS = os.path.join(os.path.expanduser(os.environ.get('MESHPUTER_RADIO_HOME', '~/.local/share/meshputer-radio')), 'daemon.status')
 
 
 def _run(cmd, **kw):
@@ -518,6 +519,7 @@ def pad(s: str, n: int) -> str:
 # ======================================================================
 
 SCREEN_OFF_CHOICES = (0, 30, 60, 120, 300, 600)      # seconds without a key; 0 = never
+SCREEN_OFF_DEFAULT = 30
 LOCKED_OFF = 5                                       # a locked screen goes dark this soon
 
 
@@ -546,12 +548,18 @@ def backlight_file() -> str | None:
 
 class ScreenMixin:
     def init_screen(self, screen_off):
-        self.screen_off = screen_off if screen_off in SCREEN_OFF_CHOICES else 0
+        self.screen_off = screen_off if screen_off in SCREEN_OFF_CHOICES else SCREEN_OFF_DEFAULT
         self.backlight = backlight_file()
         self.dark = False
         self.locked = False
         self.lock_tab = False                    # locked, and Tab was just pressed
         self.last_wake = time.monotonic()
+        self.cap_missing = False
+        self.cap_checked = 0.0
+        self.gps = Gps(gps_device() or '')
+        if self.gps.path:
+            self.gps.open()
+        self.gps_shown = 0.0
 
     def light(self, on: bool):
         if not self.backlight:
@@ -570,7 +578,41 @@ class ScreenMixin:
         if self.dark:
             self.light(True)
 
+    def check_cap(self):
+        """The radio daemon on this machine says in its status file whether the LoRa Cap is there."""
+        if time.monotonic() - self.cap_checked < 2:
+            return
+        self.cap_checked = time.monotonic()
+        missing = False
+        if HOST == LOCAL and not REMOTE:
+            try:
+                with open(RADIO_STATUS) as f:
+                    st = json.load(f)
+                # while connected only a fresh report counts; after the daemon gave up its last word holds for a while
+                missing = st.get('cap') is False and time.time() - st.get('written', 0) < (10 if self.mc else 300)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        if missing != self.cap_missing:
+            self.cap_missing = missing
+            if missing:
+                log.warning('the radio finds no LoRa Cap')
+            self.dirty = True
+
+    def gps_tick(self):
+        self.gps.poll()
+        if self.details is not None and self.details_title == 'GPS' and time.monotonic() - self.gps_shown >= 1:
+            self.gps_shown = time.monotonic()                  # the open window follows the receiver
+            self.details = self.gps.lines()
+            self.dirty = True
+
+    def gps_window(self):
+        self.gps.poll()
+        self.gps_shown = time.monotonic()
+        self.show('GPS', self.gps.lines())
+
     def idle_tick(self):
+        self.check_cap()
+        self.gps_tick()
         after = LOCKED_OFF if self.locked else self.screen_off
         if after and not self.dark and time.monotonic() - self.last_wake >= after:
             self.light(False)
@@ -599,6 +641,151 @@ class ScreenMixin:
             if 0 <= y < h:
                 scr.addnstr(y, max(0, (w - len(line)) // 2), line, w - 1, curses.A_BOLD if not i else curses.A_NORMAL)
         curses.curs_set(0)
+
+
+# ======================================================================
+# gps: the GNSS receiver on the Cap-LoRa, for this app only (nothing of it goes to the radio)
+# ======================================================================
+
+GPS_DEVICE = '/dev/serial0'          # 115200 baud NMEA; needs enable_uart=1 in the Pi's config.txt
+GPS_FRESH = 10                       # seconds: older than this and the receiver is not talking
+GPS_KEEP_FIX = 600                   # seconds a lost fix still counts for distances
+
+
+def nmea_fields(line: str) -> list | None:
+    """The fields of one NMEA sentence ('$GPGGA,...*5C'), or None when its checksum is wrong."""
+    body, star, check = line.strip().partition('*')
+    if not body.startswith('$') or not star:
+        return None
+    total = 0
+    for ch in body[1:]:
+        total ^= ord(ch)
+    try:
+        return body[1:].split(',') if total == int(check[:2], 16) else None
+    except ValueError:
+        return None
+
+
+def nmea_degrees(value: str, hemisphere: str) -> float:
+    """'5223.1234', 'N' (degrees and minutes) as decimal degrees."""
+    number = float(value)
+    degrees = int(number // 100)
+    result = degrees + (number - degrees * 100) / 60
+    return -result if hemisphere in ('S', 'W') else result
+
+
+class Gps:
+    def __init__(self, path: str):
+        self.path = path
+        self.fd = None
+        self.error = ''
+        self.buf = b''
+        self.heard = 0.0             # when the last good sentence came
+        self.quality = 0             # 0 = no fix
+        self.used = 0
+        self.in_view: dict[str, int] = {}
+        self.position = None         # (lat, lon) of the last fix
+        self.fixed = 0.0             # and when that was
+        self.altitude = self.hdop = self.utc = ''
+        self.date = ''
+
+    def open(self):
+        import termios
+        try:
+            self.fd = os.open(self.path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            self.error = e.strerror or str(e)
+            return
+        try:
+            a = termios.tcgetattr(self.fd)
+            a[0] = a[3] = 0
+            a[2] = termios.CS8 | termios.CLOCAL | termios.CREAD
+            a[4] = a[5] = termios.B115200
+            termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        except termios.error:
+            pass                     # not a serial port (a test file)
+
+    def poll(self):
+        """Take in what the receiver sent since the last time; never waits."""
+        if self.fd is None:
+            return
+        for _ in range(16):
+            try:
+                data = os.read(self.fd, 4096)
+            except OSError:
+                return
+            if not data:
+                return
+            *lines, self.buf = (self.buf + data).split(b'\n')
+            self.buf = self.buf[-200:]
+            for line in lines:
+                self.feed(line.decode('ascii', 'replace'))
+
+    def feed(self, line: str):
+        f = nmea_fields(line)
+        if not f or len(f[0]) != 5:
+            return
+        talker, kind = f[0][:2], f[0][2:]
+        try:
+            if kind == 'GGA':
+                self.quality, self.used = int(f[6] or 0), int(f[7] or 0)
+                self.utc = f'{f[1][:2]}:{f[1][2:4]}:{f[1][4:6]}' if len(f[1]) >= 6 else ''
+                self.hdop, self.altitude = f[8], f[9]
+                if self.quality and f[2] and f[4]:
+                    self.position = (nmea_degrees(f[2], f[3]), nmea_degrees(f[4], f[5]))
+                    self.fixed = time.monotonic()
+            elif kind == 'GSV':
+                self.in_view[talker] = int(f[3] or 0)
+            elif kind == 'RMC' and len(f) > 9 and len(f[9]) == 6:
+                self.date = f'20{f[9][4:]}-{f[9][2:4]}-{f[9][:2]}'
+            self.heard = time.monotonic()
+        except (ValueError, IndexError):
+            pass
+
+    def talking(self) -> bool:
+        return bool(self.heard) and time.monotonic() - self.heard < GPS_FRESH
+
+    def has_fix(self) -> bool:
+        return self.talking() and self.quality > 0 and self.position is not None
+
+    def recent_position(self):
+        return self.position if self.position and time.monotonic() - self.fixed < GPS_KEEP_FIX else None
+
+    def summary(self) -> str:
+        if self.fd is None:
+            return 'not available'
+        if not self.talking():
+            return 'no data'
+        return f'fix, {self.used} satellites' if self.has_fix() else f'no fix, {sum(self.in_view.values())} in view'
+
+    def lines(self) -> list[str]:
+        """The GPS window."""
+        if self.fd is None:
+            why = self.error or 'only on the CardputerZero itself'
+            return ['No GPS: ' + why, 'It needs the Cap-LoRa and enable_uart=1 in', '/boot/firmware/config.txt.']
+        rows = [('Status', self.summary())]
+        if not self.talking():
+            rows.append(('', 'is the Cap-LoRa attached?'))
+        elif self.position:
+            age = int(time.monotonic() - self.fixed)
+            rows += [('Latitude', f'{self.position[0]:.5f}'), ('Longitude', f'{self.position[1]:.5f}')]
+            if not self.has_fix():
+                rows.append(('', f'last fix {age} s ago'))
+            elif self.altitude:
+                rows += [('Altitude', f'{self.altitude} m'), ('Precision', f'HDOP {self.hdop}')]
+        else:
+            rows.append(('', 'go outside or near a window'))
+        if self.talking() and self.utc:
+            rows.append(('Time (UTC)', f'{self.date} {self.utc}'.strip()))
+        return [f'{a:<12}{b}' for a, b in rows] + ['', 'Used for distances in this app only;', 'it is not sent to the radio.']
+
+
+def gps_device() -> str | None:
+    """The receiver to read: the CardputerZero's own, when the radio is here too. MESHPUTER_CHAT_GPS names another (tests)."""
+    forced = os.environ.get('MESHPUTER_CHAT_GPS')
+    if forced:
+        return forced
+    return GPS_DEVICE if cardputer_keyboard() and HOST == LOCAL and not REMOTE else None
 
 
 # ======================================================================
@@ -1728,12 +1915,12 @@ class SettingsMixin:
                  'rx': ('Radio', 'Radio'), 'noise': ('Noise', 'Noise'), 'clock': ('Clock', 'Clock'), 'reboot': ('Reboot', 'Boot'),
                  'name': ('Name', 'Name'), 'tx_power': ('TX power', 'TX'), 'location': ('Location', 'Loc'),
                  'autoconnect': ('Startup', 'Start'), 'auto_add': ('Auto add', 'Add'), 'repeaters': ('Rptrs', 'Rptrs'),
-                 'retries': ('Retries', 'Retry'), 'width': ('Width', 'Width'), 'lock': ('Lock', 'Lock')}
+                 'retries': ('Retries', 'Retry'), 'width': ('Width', 'Width'), 'lock': ('Lock', 'Lock'), 'gps': ('GPS', 'GPS')}
     DEFAULT_SHORTCUTS = ('help', 'options', 'actions', 'theme', 'quit')
     SLOT_KEYS = (curses.KEY_F4, curses.KEY_F5, curses.KEY_F6, curses.KEY_F7, curses.KEY_F8)
 
     SETTINGS = ('info', 'autoconnect', 'name', 'tx_power', 'location', 'clock', 'advert', 'reboot', 'auto_add', 'repeaters', 'retries', 'theme',
-                'width', 'screen_off', 'lock', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
+                'width', 'screen_off', 'lock', 'gps', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
 
     @classmethod
     def valid_shortcuts(cls, value) -> list:
@@ -1782,6 +1969,8 @@ class SettingsMixin:
             self.confirm_quit = True
         elif name == 'lock':
             self.lock()
+        elif name == 'gps':
+            self.gps_window()
         elif name == 'log':
             self.select(LOG_KEY)
         elif name == 'rx':
@@ -1817,6 +2006,7 @@ class SettingsMixin:
             ('List width', f'{self.list_width}' if self.list_width else 'automatic'),
             ('Screen off', screen_off_text(self.screen_off) if self.backlight else 'not on this screen'),
             ('Lock', 'unlock: Tab, Enter'),
+            ('GPS', self.gps.summary()),
         ] + [(f'Key {4 + i}', self.SHORTCUTS[self.set_pick if self.set_pick and self.set_sel == self.SETTINGS.index(f'key{i}')
                                                else name][0]) for i, name in enumerate(self.shortcuts)] + [
             ('Help', 'keys and commands'),
@@ -1825,6 +2015,10 @@ class SettingsMixin:
         ]
 
     def my_position(self) -> tuple[float, float] | None:
+        """Where we are, for distances: the GPS when it has (had) a fix, else what is set in the radio."""
+        return self.gps.recent_position() or self.radio_position()
+
+    def radio_position(self) -> tuple[float, float] | None:
         si = (self.mc.self_info if self.mc else None) or {}
         lat, lon = si.get('adv_lat') or 0, si.get('adv_lon') or 0
         return (lat, lon) if lat or lon else None
@@ -1832,7 +2026,7 @@ class SettingsMixin:
     def my_position_text(self) -> str:
         if not self.mc:
             return '-'
-        pos = self.my_position()
+        pos = self.radio_position()
         return f'{pos[0]:.5f}, {pos[1]:.5f}' if pos else 'not set'
 
     @staticmethod
@@ -2022,6 +2216,12 @@ class SettingsMixin:
             return
         if which == 'lock':
             self.lock()
+            return
+        if which == 'gps':
+            self.settings_open = False
+            self.menu_origin = 'options'                  # Esc on the window comes back here
+            self.gps_window()
+            self.menu_origin = None
             return
         if which == 'info':
             if self.need_radio():
@@ -2874,9 +3074,9 @@ class CommandsMixin:
     COLON_COMMANDS = frozenset(('contact', 'ct', 'menu', 'actions', 'act', 'ping', 'info', 'reboot', 'theme', 'advert', 'find', 'search',
                                 'trace', 'channel', 'ch', 'quit', 'exit', 'connect', 'disconnect', 'reload', 'options',
                                 'settings', 'clear', 'cls', 'log', 'console', 'radio', 'rx', 'rxlog', 'repeaters',
-                                'help', 'q', 'h', '?', 'lock'))
+                                'help', 'q', 'h', '?', 'lock', 'gps'))
     COMMAND_NAMES = ('act', 'actions', 'advert', 'channel', 'clear', 'connect', 'contact', 'disconnect', 'help', 'info', 'log', 'menu', 'quit',
-                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace', 'lock')
+                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace', 'lock', 'gps')
 
     def complete(self):
         """Tab completion for /commands in the input line."""
@@ -2932,6 +3132,9 @@ class CommandsMixin:
             return
         if name == 'lock':
             self.lock()
+            return
+        if name == 'gps':
+            self.gps_window()
             return
         if name == 'theme':
             self.theme_command(arg)
@@ -3043,6 +3246,7 @@ class CommandsMixin:
         ('/info  /i', 'this radio: public key, firmware, battery, ...'),
         ('/reboot', 'reboot the radio (asks first)'),
         ('Shift+Tab', 'like Tab, but backwards'),
+        ('/gps', 'position, satellites and time from the Cap-LoRa (also in Options, or on a key); used for distances, never sent'),
         ('/lock', 'lock the keys and darken the screen; Tab, then Enter unlocks (also in Options, or on a key)'),
         ('/theme [name]', 'list themes / switch to one'),
         ('/repeaters', 'show / hide repeaters'),
@@ -3670,7 +3874,7 @@ class UiMixin:
         room = w - 1 - len(title) - 2
         if room > 8:
             conn = conn if len(conn) <= room else conn[:room - 1] + '…'
-            scr.addnstr(0, w - 1 - len(conn) - 1, conn, room, theme_REV)
+            scr.addnstr(0, w - 1 - len(conn) - 1, conn, room, theme_BAD_BAR if self.cap_missing else theme_REV)
 
         # messages (with the cursor on a heading: about that group, not the conversation that happens to be open)
         self.last_body_h = body_h
@@ -4024,6 +4228,8 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
             self.add(LOG_KEY, Msg(now, '', line, recv=now), unread=problem)
 
     def connection_text(self) -> str:
+        if self.cap_missing:
+            return 'no LoRa Cap'
         if self.connecting:
             return f'connecting to {self.target()}...'
         return f'connected to {self.target()}' if self.mc else 'disconnected'
