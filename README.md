@@ -32,11 +32,22 @@ meshputer-chat uninstall [--purge]    # --purge also removes history, settings a
 Press F4 (or F1) in the chat for all keys and `/commands`. On the CardputerZero the bar at the bottom sits
 above the keys 4 to 8, and `z c f x` act as left, right, up and down.
 
-Under **Options** you choose what each of those five keys does (Help, Actions, Advert, Theme, ...) and how wide
+Logged in to a repeater as admin, **Actions** (F6) has **Manage...**: name, location, TX power, owner info, clock,
+advert, firmware version, password and reboot, without typing commands. The answers appear in the repeater's chat.
+
+**Options** is a short menu: settings are under **Radio**, **Display** and **Keys 4-8** (Enter opens, Esc goes back).
+Under **Keys 4-8** you choose what each of those five keys does (Help, Actions, Advert, Theme, ...) and how wide
 the list on the left is. Options itself always stays on one of the keys; everything else is also reachable there.
 
+**Screensaver** (Options > Display, or `/screensaver` to look now): a little mesh of your contacts and repeaters with
+floods running through it. It shows the time and the number of unread messages; any key ends it. To see it, set
+Screen off longer than the screensaver.
+
+**Wake on message** (Options > Display): which messages switch a dark screen (or the screensaver) back to the chat
+for 10 seconds: off, private (default), private + mentions, all.
+
 **Screen off** (Options) darkens the CardputerZero's screen after a while without a key; any key brings it back,
-and so does a private message. **Lock** (Options, `/lock`, or one of the five keys) ignores all keys until you
+and so can a message (see Wake on message). **Lock** (Options, `/lock`, or one of the five keys) ignores all keys until you
 press Tab and then Enter. It guards against pressing keys by accident; it is not a password. Both work while the
 chat is running.
 

@@ -18,6 +18,7 @@ import locale
 import os
 import collections
 import itertools
+import random
 import json
 import logging
 import math
@@ -423,7 +424,8 @@ def theme_init_colors(theme: str = 'blue'):
     theme_FAV = curses.color_pair(10)
     theme_REV = curses.color_pair(1)
     theme_SEL = curses.color_pair(2) | curses.A_BOLD
-    if pairs[1][0] == 'black':          # bold black is drawn grey (the CardputerZero's terminal): hard to read on a bar
+    fg = pairs[1][0]
+    if fg == 'black' or isinstance(fg, int) and 232 <= fg < 240:  # bold (near) black is drawn grey on the CardputerZero
         if curses.COLORS >= 256:
             curses.init_pair(2, 16, theme_col(pairs[1][1]))       # a black that bold does not lighten
         theme_SEL = curses.color_pair(2)
@@ -521,6 +523,8 @@ def pad(s: str, n: int) -> str:
 
 SCREEN_OFF_CHOICES = (0, 30, 60, 120, 300, 600)      # seconds without a key; 0 = never
 SCREEN_OFF_DEFAULT = 30
+WAKE_CHOICES = {'off': 'off', 'private': 'private', 'mentions': 'private + mentions', 'all': 'all'}
+WAKE_SECONDS = 10    # how long a message keeps a dark screen on
 LOCKED_OFF = 5                                       # a locked screen goes dark this soon
 
 
@@ -554,6 +558,9 @@ class ScreenMixin:
         self.dark = False
         self.locked = False
         self.lock_tab = False                    # locked, and Tab was just pressed
+        self.saver: dict | None = None           # the screensaver while it runs
+        self.flash_until = 0.0                   # a message is being shown on a screen that was off or idle
+        self.flash_dark = False
         self.last_wake = time.monotonic()
         self.cap_missing = False
         self.cap_checked = 0.0
@@ -574,8 +581,28 @@ class ScreenMixin:
             log.warning('screen: %s', e)
             self.backlight = None
 
+    def start_saver(self):
+        self.saver = {'start': time.monotonic(), 'drawn': 0.0, 'seed': random.randrange(1 << 30), 'size': None}
+        self.dirty = True
+
     def wake(self):
         self.last_wake = time.monotonic()
+        self.dirty = True
+        self.saver = None
+        self.flash_until = 0.0
+        if self.dark:
+            self.light(True)
+
+    def message_wake(self, private: bool, mention: bool = False):
+        """A message came in: when the screen is off or the screensaver runs, show the chat for WAKE_SECONDS."""
+        wanted = (self.wake_on == 'all' or self.wake_on == 'mentions' and (private or mention)
+                  or self.wake_on == 'private' and private)
+        if not wanted or not (self.dark or self.saver or self.flash_until):
+            return                                    # in use: nothing to do
+        if not self.flash_until:
+            self.flash_dark = self.dark
+        self.flash_until = time.monotonic() + WAKE_SECONDS
+        self.saver = None
         self.dirty = True
         if self.dark:
             self.light(True)
@@ -616,8 +643,20 @@ class ScreenMixin:
         self.check_cap()
         self.gps_tick()
         after = LOCKED_OFF if self.locked else self.screen_off
-        if after and not self.dark and time.monotonic() - self.last_wake >= after:
+        if self.flash_until:                         # showing a message: off again when its time is up
+            if time.monotonic() < self.flash_until:
+                return
+            self.flash_until = 0.0
+            if self.flash_dark:
+                self.light(False)
+        idle = time.monotonic() - self.last_wake
+        if after and not self.dark and idle >= after:
             self.light(False)
+        if self.screensaver and self.saver is None and not self.locked and not self.dark and idle >= self.screensaver:
+            self.start_saver()
+        if self.saver and not self.dark and time.monotonic() - self.saver['drawn'] >= 0.15:
+            self.saver['drawn'] = time.monotonic()
+            self.dirty = True
 
     def lock(self):
         self.locked, self.lock_tab = True, False
@@ -626,7 +665,7 @@ class ScreenMixin:
 
     def screen_key(self, k) -> bool:
         """Every key passes here first; True when it is used up: it only woke the screen, or the chat is locked."""
-        was_dark = self.dark
+        was_dark = self.dark or self.saver is not None      # the key that ends the screensaver does nothing else
         self.wake()
         if not self.locked:
             return was_dark
@@ -634,6 +673,89 @@ class ScreenMixin:
             self.locked = False
         self.lock_tab = k == '\t'
         return True
+
+    def saver_mesh(self, h: int, w: int) -> tuple:
+        """Our node in the middle and contacts and repeaters around it, linked to their nearest neighbour."""
+        rnd = random.Random(self.saver['seed'])
+        names = [screen_name(n) for _, n in self.contact_entries()]
+        rnd.shuffle(names)
+        me = ((self.mc.self_info or {}).get('name') if self.mc else None) or 'me'
+        cells = [(cy, cx) for cy in range(3) for cx in range(4)]           # a loose grid, so that names do not overlap
+        rnd.shuffle(cells)
+        ch, cw, top = max(1, (h - 2) // 3), max(1, w // 4), 1
+        nodes = [(top + (h - 2) // 2, w // 2, screen_name(me)[:12])]
+        for i, (cy, cx) in enumerate(cells[:9]):
+            y = top + cy * ch + rnd.randrange(max(1, ch - 1))
+            x = cx * cw + rnd.randrange(1, max(2, cw - 8))
+            if abs(y - nodes[0][0]) > 1 or abs(x - nodes[0][1]) > 10:
+                nodes.append((min(h - 2, y), min(w - 3, x), names[i][:10] if i < len(names) else ''))   # no name twice
+        hops, links, todo = {0: 0}, [], set(range(1, len(nodes)))
+        while todo:                       # nearest unlinked node to the linked ones: a tree, so a flood reaches all
+            a, b = min(((a, b) for a in hops for b in todo),
+                       key=lambda p: (nodes[p[0]][0] - nodes[p[1]][0]) ** 2 * 6 + (nodes[p[0]][1] - nodes[p[1]][1]) ** 2)
+            links.append((a, b))
+            hops[b] = hops[a] + 1
+            todo.remove(b)
+        return nodes, links
+
+    @staticmethod
+    def saver_line(a, b) -> list:
+        (y1, x1), (y2, x2) = a[:2], b[:2]
+        n = max(abs(x2 - x1), abs(y2 - y1) * 2, 1)
+        return [(round(y1 + (y2 - y1) * i / n), round(x1 + (x2 - x1) * i / n)) for i in range(n + 1)]
+
+    def draw_saver(self, scr, h: int, w: int):
+        sv = self.saver
+        if sv['size'] != (h, w):
+            sv['size'], (sv['nodes'], sv['links']) = (h, w), self.saver_mesh(h, w)
+        nodes, links = sv['nodes'], sv['links']
+
+        def put(y, x, text, attr=curses.A_NORMAL):
+            if 0 <= y < h and 0 <= x < w - 1:
+                try:
+                    scr.addnstr(y, x, text, w - 1 - x, attr)
+                except curses.error:
+                    pass
+
+        # one flood at a time: from a random node outwards, a hop per HOP seconds, then a short rest
+        HOP, age = 0.9, time.monotonic() - sv['start']
+        near: dict[int, list] = {i: [] for i in range(len(nodes))}
+        for a, b in links:
+            near[a].append(b)
+            near[b].append(a)
+        span = HOP * (len(nodes) + 1)
+        rnd = random.Random(sv['seed'] + int(age / span))
+        dist = {rnd.randrange(len(nodes)): 0}
+        queue = list(dist)
+        for a in queue:
+            for b in near[a]:
+                if b not in dist:
+                    dist[b] = dist[a] + 1
+                    queue.append(b)
+        step = (age % span) / HOP
+        packets = []
+        for a, b in links:
+            line = self.saver_line(nodes[a], nodes[b])
+            for y, x in line[1:-1]:
+                put(y, x, '.', theme_NOTE)
+            first, then = (a, b) if dist[a] < dist[b] else (b, a)
+            if dist[first] <= step < dist[first] + 1:
+                way = line if first == a else line[::-1]
+                packets.append(way[int((step - dist[first]) * (len(way) - 1))])
+        for i, (y, x, name) in enumerate(nodes):
+            since = step - dist[i]
+            lit = 0 <= since < 1.5
+            attr = theme_SEL if lit else theme_HEAD if i == 0 else curses.A_NORMAL
+            put(y, x, '@' if i == 0 else 'O' if lit else 'o', attr)
+            start = max(0, min(x - len(name) // 2, w - 1 - len(name)))
+            put(y + 1, start, name, theme_UNREAD if lit else theme_ME)
+        for y, x in packets:
+            put(y, x, '*', theme_UNREAD)
+        unread = sum(n for k, n in self.unread.items() if k not in (LOG_KEY, RX_KEY))
+        put(0, 1, 'M e s h C o r e', theme_HEAD)
+        right = (f'{unread} unread  ' if unread else '') + datetime.now().strftime('%H:%M')
+        put(0, w - 2 - len(right), right, theme_UNREAD if unread else theme_NOTE)
+        curses.curs_set(0)
 
     def draw_locked(self, scr, h: int, w: int):
         unread = sum(n for k, n in self.unread.items() if k not in (LOG_KEY, RX_KEY))     # messages only
@@ -989,6 +1111,23 @@ class RepeaterMixin:
     NO_REPLY = ['no reply (timed out)',
                 'The node may be out of range, busy, or it may only share this after a login.']
 
+    async def anon_request(self, c: dict, send) -> tuple[bytes | None, list[str]]:
+        """Owner info, regions, clock: returns (the answer, []) or (None, what to show instead). The library's own
+        helpers for these say nothing about why there is no answer, so a radio that refuses looked like a time-out."""
+        async with self.radio_lock:
+            r = await send(c, 0, 15)
+            if r.type == EventType.ERROR:
+                why = ('this radio does not support the request' if r.payload.get('error_code') == 1
+                       else describe_error(r.payload))
+                return None, [f'not sent: {why}']
+            timeout = max(15, r.payload.get('suggested_timeout', 4000) / 800)
+            ev = await self.mc.wait_for_event(EventType.BINARY_RESPONSE,
+                                              attribute_filters={'tag': r.payload['expected_ack'].hex()}, timeout=timeout)
+        if ev is None:
+            return None, ['no reply (timed out)', 'These are only answered over a direct route: a repeater',
+                          'in range, or one with a known path to it.']
+        return bytes.fromhex(ev.payload['data']), []
+
     async def repeater_status(self, c: dict) -> list[str]:
         async with self.radio_lock:
             p = await self.mc.commands.req_status_sync(c, min_timeout=15)
@@ -1056,6 +1195,8 @@ class RepeaterMixin:
         '  advert                send an advert now',
         '  neighbors             list heard neighbours',
         '  password <new>        change the admin password',
+        '',
+        'Logged in as admin, the Actions menu also has Manage... for the common ones.',
         '  reboot                restart the node',
         '',
         'Room servers do not take commands: after logging in you can post to them normally.',
@@ -1084,6 +1225,7 @@ class RepeaterMixin:
             return
         self.admin.add(key)
         role = 'admin' if ev.payload.get('is_admin') else 'guest'
+        (self.full_admin.add if role == 'admin' else self.full_admin.discard)(key)
         self.select(('d', key))
         self.note(f'logged in to {name} as {role}.'
                   + (' Lines you type are sent as commands (see Commands in the menu).' if c.get('type') == 2 else ''))
@@ -1098,13 +1240,14 @@ class RepeaterMixin:
     async def apply_logout(self, c: dict):
         key = c['public_key'][:12]
         self.admin.discard(key)
+        self.full_admin.discard(key)
         if self.mc:
             async with self.radio_lock:
                 await self.mc.commands.send_logout(c)
         self.status = f'logged out of {c.get("adv_name", "?")}'
 
-    async def send_admin(self, text: str):
-        """A line typed in a repeater chat goes out as a CLI command."""
+    async def send_admin(self, text: str, shown: str | None = None):
+        """A line typed in a repeater chat goes out as a CLI command. `shown` is kept in the chat instead, for secrets."""
         c = self.selected_contact()
         if c is None or not self.need_radio():
             return
@@ -1112,7 +1255,9 @@ class RepeaterMixin:
             self.status = 'log in first: Enter on the repeater, then "Log in"'
             return
         now = int(datetime.now().timestamp())
-        msg = Msg(now, 'me', text, mine=True, recv=now)
+        if shown is None and text.startswith('password '):
+            shown = 'password ********'
+        msg = Msg(now, 'me', shown or text, mine=True, recv=now)
         self.add(self.selected, msg)
         async with self.radio_lock:
             r = await self.mc.commands.send_cmd(c, text, now)
@@ -1125,32 +1270,29 @@ class RepeaterMixin:
         self.dirty = True
 
     async def repeater_owner(self, c: dict) -> list[str]:
-        async with self.radio_lock:
-            res = await self.mc.commands.req_owner_sync(c, min_timeout=15)
-        if not res:
-            return self.NO_REPLY
-        rows = [('Node name', res.get('name') or '-')]
-        out = [f'{a + ":":<14}{b}' for a, b in rows]
-        owner = (res.get('owner') or '').strip()
+        data, problem = await self.anon_request(c, self.mc.commands.req_owner_async)
+        if data is None:
+            return problem
+        name, _, owner = data[4:].decode('utf-8', 'ignore').strip('\x00').partition('\n')    # 4 bytes: its clock
+        out = [f'{"Node name:":<14}{name or "-"}']
+        owner = owner.strip('\x00').strip()
         out += ['Owner info:'] + ([f'  {l}' for l in owner.splitlines()] if owner else ['  (none set)'])
         return out
 
     async def repeater_regions(self, c: dict) -> list[str]:
-        async with self.radio_lock:
-            res = await self.mc.commands.req_regions_sync(c, min_timeout=15)
-        if res is None:
-            return self.NO_REPLY
+        data, problem = await self.anon_request(c, self.mc.commands.req_regions_async)
+        if data is None:
+            return problem
+        res = data[4:].decode('utf-8', 'ignore').strip('\x00')
         regions = [r for r in res.replace(',', '\n').split() if r]
         return regions or ['The node reports no regions.']
 
     async def repeater_clock(self, c: dict) -> list[str]:
         """The repeater's own clock, from the anonymous 'basic' request (no login needed)."""
         t0 = time.time()
-        async with self.radio_lock:
-            res = await self.mc.commands.req_basic_sync(c, min_timeout=15)
-        if not res or not res.get('data'):
-            return self.NO_REPLY
-        raw = bytes.fromhex(res['data'])
+        raw, problem = await self.anon_request(c, self.mc.commands.req_basic_async)
+        if not raw:
+            return problem or self.NO_REPLY
         words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw) - 3, 4)]
         ok = lambda w: 1_700_000_000 <= w <= 4_100_000_000      # a plausible unix time (2023..2100)
         # the reply starts with the echoed request tag; the clock follows it
@@ -1305,6 +1447,7 @@ class ConnectionMixin:
         self.contact_cache = dict(mc.contacts)
         self.pending_acks.clear()
         self.admin.clear()
+        self.full_admin.clear()
         self.status = reason
         self.dirty = True
         try:
@@ -1498,9 +1641,11 @@ class MessagingMixin:
         who = c['adv_name'] if c else prefix[:8]
         info = dict(p)
         info.update(self.rx_route('TXT_MSG', p.get('text', ''), p.get('sender_timestamp'), prefix))
-        self.wake()
+        if p.get('text', '').lower().startswith('password now:'):      # a repeater repeats the new one: not to be kept
+            p['text'] = info['text'] = 'password changed'
         self.add(('d', prefix), Msg(p.get('sender_timestamp', 0), who, p.get('text', ''),
                                     recv=int(datetime.now().timestamp()), info=info))
+        self.message_wake(private=True)
 
     def on_chan_msg(self, event):
         p = event.payload
@@ -1513,6 +1658,9 @@ class MessagingMixin:
         if self.is_blocked(key, self.sender_of(msg)):
             return
         self.add(key, msg)
+        me = ((self.mc.self_info or {}).get('name') if self.mc else '') or ''
+        if self.counts_unread(key, msg):             # not for a channel with notifications off
+            self.message_wake(private=False, mention=bool(me) and me.lower() in msg.text.lower())
 
     def on_ack(self, event):
         m = self.pending_acks.pop(event.payload.get('code', ''), None)
@@ -1941,11 +2089,26 @@ class SettingsMixin:
     DEFAULT_SHORTCUTS = ('help', 'options', 'actions', 'theme', 'quit')
     SLOT_KEYS = (curses.KEY_F4, curses.KEY_F5, curses.KEY_F6, curses.KEY_F7, curses.KEY_F8)
 
-    SETTINGS = ('info', 'autoconnect', 'name', 'tx_power', 'location', 'clock', 'advert', 'reboot', 'auto_add', 'repeaters', 'retries', 'theme',
-                'width', 'screen_off', 'lock', 'gps', 'key0', 'key1', 'key2', 'key3', 'key4', 'help', 'actions', 'quit')
+    # Options: a short menu, with submenus for the settings; every page fits on the CardputerZero's screen
+    PAGES = {'main': ('radio', 'display', 'keys', 'gps', 'advert', 'lock', 'actions', 'help', 'quit'),
+             'radio': ('name', 'tx_power', 'location', 'auto_add', 'retries', 'autoconnect', 'clock', 'info', 'reboot'),
+             'display': ('theme', 'width', 'screensaver', 'screen_off', 'wake_on', 'repeaters'),
+             'keys': ('key0', 'key1', 'key2', 'key3', 'key4')}
+    PAGE_TITLES = {'main': 'Options', 'radio': 'Options: Radio', 'display': 'Options: Display', 'keys': 'Options: Keys 4-8'}
+
+    @property
+    def SETTINGS(self) -> tuple:
+        """The rows of the page of Options that is open."""
+        return self.PAGES[self.page]
+
+    def open_page(self, page: str, row: str | None = None):
+        self.page = page
+        self.set_sel = self.PAGES[page].index(row) if row else 0
+        self.set_edit = self.key_base = None
+        self.dirty = True
 
     # settings with a fixed set of values: < and > change them, at once
-    CHOICES = ('autoconnect', 'tx_power', 'auto_add', 'repeaters', 'retries', 'theme', 'width', 'screen_off', 'key0', 'key1', 'key2', 'key3', 'key4')
+    CHOICES = ('autoconnect', 'tx_power', 'auto_add', 'repeaters', 'retries', 'theme', 'width', 'screensaver', 'screen_off', 'wake_on', 'key0', 'key1', 'key2', 'key3', 'key4')
 
     async def change_setting(self, which: str, step: int):
         """One step left or right in Options; it takes effect and is saved at once."""
@@ -1955,6 +2118,14 @@ class SettingsMixin:
             self.change_width(step)
         elif which == 'screen_off':
             self.change_screen_off(step)
+        elif which == 'wake_on':
+            names = list(WAKE_CHOICES)
+            self.wake_on = names[(names.index(self.wake_on) + step) % len(names)]
+            self.save_config()
+        elif which == 'screensaver':
+            i = SCREEN_OFF_CHOICES.index(self.screensaver)
+            self.screensaver = SCREEN_OFF_CHOICES[(i + step) % len(SCREEN_OFF_CHOICES)]
+            self.save_config()
         elif which == 'theme':
             names = list(theme_THEMES)
             self.set_theme(names[(names.index(self.theme) + step) % len(names)])
@@ -2022,15 +2193,16 @@ class SettingsMixin:
     async def run_shortcut(self, name: str):
         self.dirty = True
         if name == 'options':
-            self.settings_open, self.set_edit, self.key_base = not self.settings_open, None, None
+            self.settings_open = not self.settings_open
+            self.open_page('main')
             return
         if name == 'theme':
             await self.apply_setting('theme')
             return
         if name in ('autoconnect', 'name', 'tx_power', 'location', 'auto_add', 'repeaters', 'retries', 'width'):
             # a setting: show it in Options and press Enter there, so the new value (or the input) is in sight
-            self.settings_open, self.set_edit, self.key_base = True, None, None
-            self.set_sel = self.SETTINGS.index(name)
+            self.settings_open = True
+            self.open_page(next(page for page, rows in self.PAGES.items() if name in rows), name)
             await self.handle_settings_key('\n')
             return
         self.settings_open = False
@@ -2065,29 +2237,36 @@ class SettingsMixin:
         si = (self.mc.self_info if self.mc else None) or {}
         onoff = lambda b: 'on' if b else 'off'
         dash = lambda k: str(si[k]) if k in si else '-'
-        return [
-            ('This radio', 'public key, firmware, battery...'),
-            ('Connect on startup', onoff(self.auto_connect)),
-            ('Device name', dash('name')),
-            ('TX power (dBm)', dash('tx_power')),
-            ('Location (lat, lon)', self.my_position_text()),
-            ('Set radio clock', 'to this computer\'s time'),
-            ('Send advert', 'zero hop / flood...'),
-            ('Reboot radio', 'asks first'),
-            ('Auto add discovered contacts',
-             onoff(not si['manual_add_contacts']) if 'manual_add_contacts' in si else '-'),
-            ('Show repeaters in list', onoff(self.show_repeaters)),
-            ('Send retries', str(self.retries)),
-            ('Theme', self.theme),
-            ('List width', f'{self.list_width}' if self.list_width else 'automatic'),
-            ('Screen off', screen_off_text(self.screen_off) if self.backlight else 'not on this screen'),
-            ('Lock', 'unlock: Tab, Enter'),
-            ('GPS', self.gps.summary()),
-        ] + [(f'Key {4 + i}', self.SHORTCUTS[name][0]) for i, name in enumerate(self.shortcuts)] + [
-            ('Help', 'keys and commands'),
-            ('Actions', 'for the selected item...'),
-            ('Quit', 'leave the chat'),
-        ]
+        summary = ', '.join(x for x in (str(si.get('name', '')), f'{si["tx_power"]} dBm' if 'tx_power' in si else '') if x)
+        rows = {
+            'radio': ('Radio  >', summary or '-'),
+            'display': ('Display  >', f'{self.theme}, {screen_off_text(self.screen_off) if self.backlight else "always on"}'),
+            'keys': ('Keys 4-8  >', ''),
+            'gps': ('GPS', self.gps.summary()),
+            'advert': ('Send advert', 'zero hop / flood...'),
+            'lock': ('Lock', 'unlock: Tab, Enter'),
+            'actions': ('Actions', 'for the selected item...'),
+            'help': ('Help', 'keys and commands'),
+            'quit': ('Quit', 'leave the chat'),
+            'name': ('Device name', dash('name')),
+            'tx_power': ('TX power (dBm)', dash('tx_power')),
+            'location': ('Location (lat, lon)', self.my_position_text()),
+            'auto_add': ('Auto add contacts',
+                         onoff(not si['manual_add_contacts']) if 'manual_add_contacts' in si else '-'),
+            'retries': ('Send retries', str(self.retries)),
+            'autoconnect': ('Connect on startup', onoff(self.auto_connect)),
+            'clock': ('Set radio clock', 'to this computer\'s time'),
+            'info': ('This radio', 'key, firmware, battery'),
+            'reboot': ('Reboot radio', 'asks first'),
+            'theme': ('Theme', self.theme),
+            'width': ('List width', f'{self.list_width}' if self.list_width else 'automatic'),
+            'wake_on': ('Wake on message', WAKE_CHOICES[self.wake_on]),
+            'screensaver': ('Screensaver', screen_off_text(self.screensaver)),
+            'screen_off': ('Screen off', screen_off_text(self.screen_off) if self.backlight else 'not on this screen'),
+            'repeaters': ('Show repeaters', onoff(self.show_repeaters)),
+            **{f'key{i}': (f'Key {4 + i}', self.SHORTCUTS[name][0]) for i, name in enumerate(self.shortcuts)},
+        }
+        return [rows[which] for which in self.SETTINGS]
 
     def my_position(self) -> tuple[float, float] | None:
         """Where we are, for distances: the GPS when it has (had) a fix, else what is set in the radio."""
@@ -2280,6 +2459,9 @@ class SettingsMixin:
         self.save_config()
 
     async def apply_setting(self, which: str, text: str | None = None):
+        if which in self.PAGES:
+            self.open_page(which)
+            return
         if which in ('help', 'actions', 'quit'):
             await self.run_shortcut(which)
             return
@@ -2366,6 +2548,8 @@ class SettingsMixin:
                 self.set_edit = self.set_edit[:-1]
             elif isinstance(k, str) and k.isprintable():
                 self.set_edit += k
+        elif k == '\x1b' and self.page != 'main':
+            self.open_page('main', self.page)          # one level up, on the row we came from
         elif k in ('\x1b', curses.KEY_F2):
             self.settings_open = False
         elif k == curses.KEY_BTAB:
@@ -2453,7 +2637,8 @@ class SettingsMixin:
         y0, x0 = max(0, (h - bh) // 2), max(0, (w - bw) // 2)
         for y in range(min(bh, h - y0)):
             scr.addstr(y0 + y, x0, blank(bw), theme_REV)
-        scr.addnstr(y0, x0 + 1, 'Options' + (' (more: ↑/↓)' if vis < len(rows) else ''), bw - 2, theme_REV | curses.A_BOLD)
+        scr.addnstr(y0, x0 + 1, self.PAGE_TITLES[self.page] + (' (more: ↑/↓)' if vis < len(rows) else ''), bw - 2, theme_REV | curses.A_BOLD)
+        col = max(len(label) for label, _ in rows) + 2            # the values start right after the longest label
         for i in range(off, off + vis):
             label, val = rows[i]
             if i == self.set_sel and self.set_edit is not None:
@@ -2461,7 +2646,7 @@ class SettingsMixin:
             which = self.SETTINGS[i]
             if i == self.set_sel and self.set_edit is None and which in self.CHOICES:
                 val = f'< {val} >'                        # left and right change this one
-            line = f'{label:<31}{val}'
+            line = f'{label:<{col}}{val}'
             attr = theme_SEL if i == self.set_sel else theme_REV
             scr.addnstr(y0 + 1 + i - off, x0 + 1, pad(line, bw - 2), bw - 2, attr)
         which = self.SETTINGS[self.set_sel]
@@ -2472,7 +2657,11 @@ class SettingsMixin:
         elif which in self.CHOICES:
             hint = '←/→ change · Esc close'
         else:
-            hint = 'Enter select · Esc close'
+            hint = 'Enter open · Esc close' if which in self.PAGES else 'Enter select · Esc close'
+        if which == 'screensaver' and self.backlight and self.screen_off and self.screensaver >= self.screen_off:
+            hint = 'set Screen off longer, or it never shows'
+        if self.page != 'main':
+            hint = hint.replace('Esc close', 'Esc back')
         scr.addnstr(y0 + bh - 1, x0 + 1, hint, bw - 2, theme_REV | curses.A_DIM)
         curses.curs_set(0)
 
@@ -2571,7 +2760,60 @@ class ContactsMixin:
             self.status = 'Log cleared' if action == 'clearlog' else 'Radio packets cleared'
         self.dirty = True
 
+    MANAGE_ACTIONS = (
+        ('Set name...', 'm_name'), ('Set location...', 'm_location'), ('Set TX power...', 'm_tx'),
+        ('Set owner info...', 'm_owner'), ('Sync clock', 'm_clock'), ('Send advert', 'm_advert'),
+        ('Firmware version', 'm_ver'), ('Change password...', 'm_password'), ('Reboot...', 'm_reboot'),
+    )
+
+    async def manage_action(self, action: str, c: dict):
+        """Manage... of a repeater we are admin of: each entry is a command in its chat, where the answer appears."""
+        name = c.get('adv_name', '?')
+        self.select(('d', c['public_key'][:12]))
+        self.focus = 'input'
+        simple = {'m_clock': 'clock sync', 'm_advert': 'advert', 'm_ver': 'ver'}
+        if action in simple:
+            await self.send_admin(simple[action])
+            return
+        if action == 'm_reboot':
+            self.confirm_remove = {'label': f'Reboot repeater {name}', 'run': lambda: self.send_admin('reboot')}
+            return
+        label = {'m_name': f'New name for {name}', 'm_location': 'Location "lat, lon" (decimal degrees)',
+                 'm_tx': f'TX power in dBm for {name}', 'm_owner': f'Owner info for {name}',
+                 'm_password': f'New admin password for {name}'}[action]
+
+        async def done(text: str, contact: dict):
+            text = text.strip()
+            if not text:
+                self.status = 'nothing sent'
+                return
+            if action == 'm_location':
+                pos = self.parse_position(text)
+                if pos is None:
+                    self.status = 'location: enter "lat, lon" in decimal degrees, e.g. 52.37, 4.89'
+                    return
+                await self.send_admin(f'set lat {pos[0]}')
+                await asyncio.sleep(2)                     # let it answer before the next one goes out
+                await self.send_admin(f'set lon {pos[1]}')
+                return
+            if action == 'm_tx' and not text.lstrip('-').isdigit():
+                self.status = 'TX power must be a number'
+                return
+            if action == 'm_password':
+                await self.send_admin(f'password {text}', shown='password ********')
+                if self.passwords.pop(contact['public_key'][:12], None) is not None:
+                    self.store_passwords()                 # the remembered one is no longer right
+                return
+            command = {'m_name': 'set name', 'm_tx': 'set tx', 'm_owner': 'set owner.info'}[action]
+            await self.send_admin(f'{command} {text}')
+
+        self.ask = {'label': label, 'text': '', 'cb': done, 'contact': c}
+        if action == 'm_password':
+            self.ask['secret'] = True
+
     def menu_actions(self) -> tuple:
+        if self.manage_menu:
+            return self.MANAGE_ACTIONS
         if self.group_menu:
             return self.group_actions(self.group_menu)
         key = self.selected or ('x',)
@@ -2596,6 +2838,8 @@ class ContactsMixin:
                 extra += [('Neighbours', 'neighbours'), ('Regions', 'regions')]
             pk = c.get('public_key', '')[:12]
             rep = c.get('type') == 2
+            if rep and pk in self.full_admin:
+                extra.append(('Manage...', 'manage'))
             if pk in self.admin:
                 if rep:
                     extra.append(('Commands...', 'cmdhelp'))
@@ -2629,6 +2873,7 @@ class ContactsMixin:
         key = self.selected
         head = self.cursor_header() if self.focus == 'side' else None
         self.group_menu = head[1] if head else None
+        self.manage_menu = False
         if head:                                      # the cursor rests on a heading: actions for that group
             self.cmenu_open, self.cmenu_sel = True, 0
         elif key is None:
@@ -2851,6 +3096,14 @@ class ContactsMixin:
         if action == 'logout':
             asyncio.create_task(self.guarded(self.apply_logout(c)))
             return
+        if action == 'manage':
+            self.manage_menu, self.cmenu_open, self.cmenu_sel = True, True, 0
+            self.dirty = True
+            return
+        if action.startswith('m_'):
+            await self.manage_action(action, c)
+            self.dirty = True
+            return
         if action == 'cmdhelp':
             self.show(f'Commands: {name}', list(self.COMMAND_HELP))
             return
@@ -3025,8 +3278,11 @@ class ContactsMixin:
 
     async def handle_cmenu_key(self, k):
         n = len(self.menu_actions())
-        if k == '\x1b' or self.is_shortcut(k, 'actions'):
-            self.cmenu_open = False
+        if k == '\x1b' and self.manage_menu:                # back to the repeater's actions, on Manage
+            self.manage_menu = False
+            self.cmenu_sel = next((i for i, a in enumerate(self.menu_actions()) if a[1] == 'manage'), 0)
+        elif k == '\x1b' or self.is_shortcut(k, 'actions'):
+            self.cmenu_open = self.manage_menu = False
         elif k == curses.KEY_BTAB:
             self.cmenu_sel = (self.cmenu_sel - 1) % n
         elif k == '\t':                                     # Tab walks through the entries, round to the top
@@ -3047,6 +3303,8 @@ class ContactsMixin:
                 await self.group_action(self.group_menu, act)
             else:
                 await self.item_action(act)
+            if act.startswith('m_'):
+                self.manage_menu = False
             popup = self.ask or self.confirm_remove
             if popup is not None and 'back' not in popup:    # a question opened by the action: Esc returns to the menu
                 popup['back'] = ('cmenu', self.cmenu_sel)
@@ -3081,7 +3339,8 @@ class ContactsMixin:
         y0, x0 = max(0, (h - bh) // 2), max(0, (w - bw) // 2)
         for y in range(bh):
             scr.addstr(y0 + y, x0, blank(bw), theme_REV)
-        scr.addnstr(y0, x0 + 1, 'Actions: ' + (self.group_menu or self.name_for(self.selected)), bw - 2, theme_REV | curses.A_BOLD)
+        title = 'Manage: ' if self.manage_menu else 'Actions: '
+        scr.addnstr(y0, x0 + 1, title + (self.group_menu or self.name_for(self.selected)), bw - 2, theme_REV | curses.A_BOLD)
         for i, (label, _) in enumerate(acts[off:off + vis], off):
             attr = theme_SEL if i == self.cmenu_sel else theme_REV
             scr.addnstr(y0 + 1 + i - off, x0 + 1, pad(label, bw - 2), bw - 2, attr)
@@ -3114,9 +3373,9 @@ class CommandsMixin:
     COLON_COMMANDS = frozenset(('contact', 'ct', 'menu', 'actions', 'act', 'ping', 'info', 'reboot', 'theme', 'advert', 'find', 'search',
                                 'trace', 'channel', 'ch', 'quit', 'exit', 'connect', 'disconnect', 'reload', 'options',
                                 'settings', 'clear', 'cls', 'log', 'console', 'radio', 'rx', 'rxlog', 'repeaters',
-                                'help', 'q', 'h', '?', 'lock', 'gps'))
+                                'help', 'q', 'h', '?', 'lock', 'gps', 'screensaver'))
     COMMAND_NAMES = ('act', 'actions', 'advert', 'channel', 'clear', 'connect', 'contact', 'disconnect', 'help', 'info', 'log', 'menu', 'quit',
-                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace', 'lock', 'gps')
+                     'reload', 'repeaters', 'ping', 'radio', 'noise', 'reboot', 'search', 'options', 'theme', 'trace', 'lock', 'gps', 'screensaver')
 
     def complete(self):
         """Tab completion for /commands in the input line."""
@@ -3175,6 +3434,9 @@ class CommandsMixin:
             return
         if name == 'gps':
             self.gps_window()
+            return
+        if name == 'screensaver':
+            self.start_saver()
             return
         if name == 'theme':
             self.theme_command(arg)
@@ -3288,6 +3550,7 @@ class CommandsMixin:
         ('/reboot', 'reboot the radio (asks first)'),
         ('Shift+Tab', 'like Tab, but backwards'),
         ('/gps', 'position, satellites and time from the Cap-LoRa (also in Options, or on a key); used for distances, never sent'),
+        ('/screensaver', 'start it now; any key ends it (Options > Display: after how long it starts by itself)'),
         ('/lock', 'lock the keys and darken the screen; Tab, then Enter unlocks (also in Options, or on a key)'),
         ('/theme [name]', 'list themes / switch to one'),
         ('/repeaters', 'show / hide repeaters'),
@@ -3530,6 +3793,7 @@ class UiMixin:
             return
         if k == curses.KEY_F2 and not self.settings_open:         # Opts
             self.settings_open = True
+            self.open_page('main')
             self.dirty = True
             return
         if self.settings_open:
@@ -3857,6 +4121,10 @@ class UiMixin:
             scr.clear()
             self.repaint = False
         scr.erase()
+        if self.saver:
+            self.draw_saver(scr, h, w)
+            scr.refresh()
+            return
         if self.locked:                              # nothing of the chat shows
             self.draw_locked(scr, h, w)
             scr.refresh()
@@ -4053,7 +4321,7 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
 
     def save_config(self):
         cfg = {'show_repeaters': self._show_repeaters, 'auto_connect': self.auto_connect,
-               'theme': self.theme, 'shortcuts': self.shortcuts, 'list_width': self.list_width, 'screen_off': self.screen_off, 'favorites': sorted(self.favorites), 'channels': self.chan_prefs, 'retries': self.retries,
+               'theme': self.theme, 'shortcuts': self.shortcuts, 'list_width': self.list_width, 'screen_off': self.screen_off, 'screensaver': self.screensaver, 'wake_on': self.wake_on, 'favorites': sorted(self.favorites), 'channels': self.chan_prefs, 'retries': self.retries,
                'collapsed': sorted(self.collapsed), 'no_times': sorted(self.no_times), 'fav_only': self.fav_only, 'contact_sort': self.contact_sort}
         try:
             os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
@@ -4132,6 +4400,10 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.list_width = width if isinstance(width, int) and MIN_SIDEBAR_W <= width <= SIDEBAR_W else 0     # 0 = automatic
         self.scr_w = 80
         self.init_screen(cfg.get('screen_off'))
+        wake_on = cfg.get('wake_on')
+        self.wake_on = wake_on if wake_on in WAKE_CHOICES else 'private'
+        saver = cfg.get('screensaver')
+        self.screensaver = saver if saver in SCREEN_OFF_CHOICES else 0
         self.jump_home: tuple | None = None  # where Alt+A started from
         self.key_base: tuple | None = None   # Options, a Key row: (slot, the layout stepping started from)
         self.scroll = 0                      # lines scrolled up from bottom
@@ -4144,6 +4416,7 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.quit = False
         self.settings_open = False
         self.set_sel = 0
+        self.page = 'main'                   # Options: the page that is open
         self.focus_trail: list[str] = []
         self.cursor: tuple | None = None     # a heading (Channels, Contacts, ...) the list cursor is on, else None
         self.collapsed: set[str] = set(cfg.get('collapsed', []))
@@ -4188,6 +4461,8 @@ class App(FocusTrail, ScreenMixin, ConnectionMixin, MessagingMixin, SettingsMixi
         self.noise_unsupported = False
         self.passwords: dict[str, str] = self.load_passwords()   # repeater key prefix -> remembered password
         self.admin: set[str] = set()         # repeaters / rooms we are logged in to (key prefixes)
+        self.full_admin: set[str] = set()    # and the ones that let us in as admin
+        self.manage_menu = False             # the Actions window shows Manage... of a repeater
         self.radio_bat: int | None = None        # companion battery in mV (None when it has no gauge)
         self.bat_local = local_battery()         # (percent, status, volts) of this machine, for the title bar
         self.node_stats: dict[str, tuple] = {}   # key prefix -> (time, status dict) from the last status request
