@@ -1196,22 +1196,23 @@ class RepeaterMixin:
         '  neighbors             list heard neighbours',
         '  password <new>        change the admin password',
         '',
-        'Logged in as admin, the Actions menu also has Manage... for the common ones.',
+        'For the common ones there is Manage... in the Actions menu (admin password).',
         '  reboot                restart the node',
         '',
         'Room servers do not take commands: after logging in you can post to them normally.',
     )
 
-    def ask_login(self, c: dict):
+    def ask_login(self, c: dict, manage: bool = False):
         name = c.get('adv_name', '?')
-        ask = {'label': f'Password for {name} (empty = guest login)', 'text': '', 'secret': True,
+        ask = {'label': f'Admin password for {name}' if manage else f'Password for {name} (empty = guest login)', 'text': '', 'secret': True,
                'check': False, 'check_label': 'Remember this password (stored unencrypted, mode 0600)',
                'contact': c}
-        ask['cb'] = lambda text, contact: self.apply_login(text, contact, remember=ask['check'])
+        ask['cb'] = lambda text, contact: self.apply_login(text, contact, remember=ask['check'], manage=manage)
         self.ask = ask
         self.dirty = True
 
-    async def apply_login(self, password: str, c: dict, saved: bool = False, remember: bool = False):
+    async def apply_login(self, password: str, c: dict, saved: bool = False, remember: bool = False,
+                          manage: bool = False):
         if not self.need_radio():
             return
         name, key = c.get('adv_name', '?'), c['public_key'][:12]
@@ -1236,6 +1237,13 @@ class RepeaterMixin:
             self.passwords[key] = password
             self.store_passwords()
             self.status = f'logged in to {name} as {role}; password saved'
+        if manage:
+            if role != 'admin':
+                self.status = f'Manage needs the admin password of {name}'
+            elif not (self.ask or self.confirm_remove):
+                self.group_menu = None
+                self.manage_menu, self.cmenu_open, self.cmenu_sel = True, True, 0
+        self.dirty = True
 
     async def apply_logout(self, c: dict):
         key = c['public_key'][:12]
@@ -2838,8 +2846,6 @@ class ContactsMixin:
                 extra += [('Neighbours', 'neighbours'), ('Regions', 'regions')]
             pk = c.get('public_key', '')[:12]
             rep = c.get('type') == 2
-            if rep and pk in self.full_admin:
-                extra.append(('Manage...', 'manage'))
             if pk in self.admin:
                 if rep:
                     extra.append(('Commands...', 'cmdhelp'))
@@ -2851,7 +2857,7 @@ class ContactsMixin:
             acts[2:2] = extra
         if c.get('type') == 2:
             cli = 'CLI: type commands' if c.get('public_key', '')[:12] in self.admin else 'CLI: log in and type commands'
-            return ((cli, 'cli'),) + tuple(acts)
+            return ((cli, 'cli'), ('Manage...', 'manage')) + tuple(acts)
         # only repeaters/rooms answer traces, so no ping for plain clients
         return (('Chat', 'chat'),) + tuple(a for a in acts if a[1] != 'ping')
 
@@ -3097,7 +3103,13 @@ class ContactsMixin:
             asyncio.create_task(self.guarded(self.apply_logout(c)))
             return
         if action == 'manage':
-            self.manage_menu, self.cmenu_open, self.cmenu_sel = True, True, 0
+            key = c['public_key'][:12]
+            if key in self.full_admin:
+                self.manage_menu, self.cmenu_open, self.cmenu_sel = True, True, 0
+            elif key in self.passwords:                     # log in first; the menu opens when that works
+                asyncio.create_task(self.guarded(self.apply_login(self.passwords[key], c, saved=True, manage=True)))
+            else:
+                self.ask_login(c, manage=True)
             self.dirty = True
             return
         if action.startswith('m_'):

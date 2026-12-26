@@ -32,7 +32,7 @@ meshputer-chat uninstall [--purge]    # --purge also removes history, settings a
 Press F4 (or F1) in the chat for all keys and `/commands`. On the CardputerZero the bar at the bottom sits
 above the keys 4 to 8, and `z c f x` act as left, right, up and down.
 
-Logged in to a repeater as admin, **Actions** (F6) has **Manage...**: name, location, TX power, owner info, clock,
+**Actions** (F6) on a repeater has **Manage...** (asks the admin password if you are not logged in): name, location, TX power, owner info, clock,
 advert, firmware version, password and reboot, without typing commands. The answers appear in the repeater's chat.
 
 **Options** is a short menu: settings are under **Radio**, **Display** and **Keys 4-8** (Enter opens, Esc goes back).
